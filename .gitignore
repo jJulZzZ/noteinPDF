@@ -9,6 +9,13 @@ __pycache__/
 # PDF générés
 output/
 
+# Identifiants OAuth & jetons Google Drive (NE JAMAIS VERSIONNER)
+credentials.json
+token.json
+
+# Cache local de synchronisation
+cache/
+
 # Fichiers temporaires / OS
 .DS_Store
 Thumbs.db
