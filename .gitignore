@@ -1,0 +1,15 @@
+# Environnements virtuels et caches Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# PDF générés
+output/
+
+# Fichiers temporaires / OS
+.DS_Store
+Thumbs.db
+*.tmp
