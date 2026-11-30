@@ -92,6 +92,13 @@ def create_app(
             raise HTTPException(status_code=500, detail="Interface statique introuvable.")
         return FileResponse(str(index_file), headers={"Cache-Control": "no-cache"})
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon() -> FileResponse:
+        ico_file = STATIC_DIR / "app.ico"
+        if ico_file.is_file():
+            return FileResponse(str(ico_file), media_type="image/x-icon")
+        raise HTTPException(status_code=404, detail="Favicon introuvable.")
+
     @app.get("/api/status")
     async def api_status() -> dict:
         status = await run_in_threadpool(drive_client.get_auth_status)
