@@ -14,7 +14,7 @@ Ce module gère :
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
 import json
@@ -83,6 +83,66 @@ class DriveRemoteFile:
     mime_type: str
     size: int
     modified_time: str
+    version: str = ""
+    properties: Dict[str, str] = field(default_factory=dict)
+
+
+NOTEIN_MIME_NOTE = "application/vnd.notein-apps.dbfile"
+NOTEIN_MIME_FOLDER = "application/vnd.notein-apps.folders"
+
+
+def parse_drive_properties(rf: DriveRemoteFile) -> Tuple[Optional[str], Dict[str, Any]]:
+    """
+    Extrait les métadonnées live faisant autorité depuis les `properties` Google Drive.
+
+    Notein met à jour ces propriétés via `files.update` lors des déplacements de dossiers,
+    renommages et mises à la corbeille SANS ré-uploader le fichier ZIP `.dbfile`.
+    Elles doivent donc toujours prévaloir sur le JSON interne du ZIP.
+    """
+    props = rf.properties or {}
+    mime = rf.mime_type or props.get("mimeType") or ""
+
+    kind: Optional[str] = None
+    if mime == NOTEIN_MIME_FOLDER or "folderId" in props:
+        kind = "folder"
+    elif mime == NOTEIN_MIME_NOTE or "noteId" in props:
+        kind = "note"
+
+    if not props:
+        return kind, {}
+
+    meta: Dict[str, Any] = {}
+    uid = props.get("folderId") if kind == "folder" else props.get("noteId")
+    if uid and uid != "null":
+        meta["id"] = str(uid)
+
+    title = props.get("title")
+    if title is not None and title != "null":
+        meta["title"] = str(title)
+
+    if "parentId" in props:
+        raw_parent = props.get("parentId")
+        meta["parentId"] = None if raw_parent in (None, "", "null") else str(raw_parent)
+
+    if "inTrashBin" in props:
+        meta["inTrashBin"] = str(props["inTrashBin"]).strip().lower() == "true"
+
+    if "favorite" in props:
+        meta["favorite"] = str(props["favorite"]).strip().lower() == "true"
+
+    if "lastModificationTime" in props:
+        try:
+            meta["lastModificationTime"] = int(props["lastModificationTime"])
+        except (TypeError, ValueError):
+            pass
+
+    if "sort" in props:
+        try:
+            meta["sortKey"] = int(props["sort"])
+        except (TypeError, ValueError):
+            pass
+
+    return kind, meta
 
 
 @dataclass(frozen=True)
@@ -100,17 +160,25 @@ class ArchiveMeta:
 # =============================================================================
 
 
-def _is_folder_meta_entry(entry_name: str) -> bool:
-    """Identifie l'entrée JSON de métadonnées d'un fichier .folders Notein."""
-    base = entry_name.rsplit("/", 1)[-1]
-    return (
-        base.startswith("folder_")
-        and base != "folder_labels.json"
-        and not base.startswith("folder_tn_")
-    )
+def _is_folder_meta_entry(entry_name: str, is_known_folder_zip: bool = False) -> bool:
+    """
+    Identifie l'entrée JSON de métadonnées d'un fichier .folders Notein.
+
+    Cas particulier validé sur "Exam/homework" : lorsque le titre du dossier contient
+    un slash `/`, Android tronque le préfixe `folder_Exam/` et nomme l'entrée ZIP
+    uniquement `homework`. En présence de `folder_labels.json` / `folder_tn_*`
+    (ou du MIME `.folders`), toute entrée non-label et non-thumbnail est donc candidate.
+    """
+    if entry_name == "folder_labels.json" or entry_name.startswith("folder_tn_"):
+        return False
+    if entry_name.startswith("folder_"):
+        return True
+    if is_known_folder_zip and not entry_name.endswith(".json") and not entry_name.endswith(".png"):
+        return True
+    return False
 
 
-def _classify_and_parse_small_zip(raw_bytes: bytes) -> ArchiveMeta:
+def _classify_and_parse_small_zip(raw_bytes: bytes, mime_type: str = "") -> ArchiveMeta:
     """Analyse complète en mémoire d'une petite archive ZIP (<= 40 Ko, ex. .folders)."""
     if len(raw_bytes) < 22 or raw_bytes[:4] != b"PK\x03\x04":
         return ArchiveMeta(kind="unknown", entry_name=None, meta={}, bytes_transferred=len(raw_bytes))
@@ -127,16 +195,30 @@ def _classify_and_parse_small_zip(raw_bytes: bytes) -> ArchiveMeta:
                         meta=data,
                         bytes_transferred=len(raw_bytes),
                     )
-            for name in names:
-                if _is_folder_meta_entry(name):
-                    data = json.loads(zf.read(name).decode("utf-8"))
-                    if isinstance(data, dict):
+            is_folder_zip = (
+                mime_type == NOTEIN_MIME_FOLDER
+                or "folder_labels.json" in names
+                or any(n.startswith("folder_tn_") for n in names)
+            )
+            # Priorité aux entrées `folder_*`, puis repli pour titres contenant `/` (ex. `homework`)
+            ordered = sorted(names, key=lambda n: (0 if n.startswith("folder_") else 1, n))
+            for name in ordered:
+                if not _is_folder_meta_entry(name, is_known_folder_zip=is_folder_zip):
+                    continue
+                try:
+                    raw_entry = zf.read(name)
+                    if len(raw_entry) > 16384 or raw_entry.startswith(b"\x89PNG"):
+                        continue
+                    data = json.loads(raw_entry.decode("utf-8"))
+                    if isinstance(data, dict) and ("id" in data or "title" in data):
                         return ArchiveMeta(
                             kind="folder",
                             entry_name=name,
                             meta=data,
                             bytes_transferred=len(raw_bytes),
                         )
+                except (UnicodeDecodeError, json.JSONDecodeError, zlib.error):
+                    continue
     except (zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError, KeyError, zlib.error):
         pass
 
@@ -146,6 +228,7 @@ def _classify_and_parse_small_zip(raw_bytes: bytes) -> ArchiveMeta:
 def extract_archive_meta_from_ranges(
     total_size: int,
     fetch_range_fn: Callable[[int, int], bytes],
+    mime_type: str = "",
 ) -> ArchiveMeta:
     """
     Extrait `note_meta.json` ou `folder_<Titre>` d'une archive ZIP distante
@@ -162,7 +245,7 @@ def extract_archive_meta_from_ranges(
     # Cas 1 : Petite archive (ex. .folders ~20-35 Ko) -> 1 seule requête suffit
     if total_size <= SMALL_ARCHIVE_THRESHOLD:
         raw = fetch_range_fn(0, total_size - 1)
-        return _classify_and_parse_small_zip(raw)
+        return _classify_and_parse_small_zip(raw, mime_type=mime_type)
 
     bytes_transferred = 0
 
@@ -188,8 +271,8 @@ def extract_archive_meta_from_ranges(
         cd_buf = fetch_range_fn(cd_offset, cd_end)
         bytes_transferred += len(cd_buf)
 
-    # Parcours du Central Directory pour repérer l'entrée JSON cible
-    target: Optional[Tuple[str, str, int, int, int, int]] = None  # (kind, fname, comp_method, comp_size, fname_len, local_off)
+    # Collecte toutes les entrées du Central Directory pour détecter aussi les dossiers avec `/`
+    cd_entries: List[Tuple[str, int, int, int, int]] = []
     pos = 0
     cd_len = len(cd_buf)
     while pos + 46 <= cd_len:
@@ -216,12 +299,21 @@ def extract_archive_meta_from_ranges(
             break
         fname = cd_buf[pos + 46 : name_end].decode("utf-8", errors="replace")
         pos = name_end + extra_len + comment_len
+        cd_entries.append((fname, comp_method, comp_size, fname_len, local_hdr_off))
 
+    is_folder_zip = (
+        mime_type == NOTEIN_MIME_FOLDER
+        or any(e[0] == "folder_labels.json" or e[0].startswith("folder_tn_") for e in cd_entries)
+    )
+
+    target: Optional[Tuple[str, str, int, int, int, int]] = None
+    for fname, comp_method, comp_size, fname_len, local_hdr_off in cd_entries:
         if fname == "note_meta.json":
             target = ("note", fname, comp_method, comp_size, fname_len, local_hdr_off)
             break
-        if _is_folder_meta_entry(fname) and target is None:
-            target = ("folder", fname, comp_method, comp_size, fname_len, local_hdr_off)
+        if _is_folder_meta_entry(fname, is_known_folder_zip=is_folder_zip) and comp_size < 16384:
+            if target is None or fname.startswith("folder_"):
+                target = ("folder", fname, comp_method, comp_size, fname_len, local_hdr_off)
 
     if target is None:
         return ArchiveMeta(kind="unknown", entry_name=None, meta={}, bytes_transferred=bytes_transferred)
@@ -492,11 +584,13 @@ class GoogleDriveNoteinClient(BaseNoteinDriveClient):
                     q=query,
                     pageSize=1000,
                     pageToken=page_token,
-                    fields="nextPageToken, files(id, name, mimeType, size, modifiedTime)",
+                    fields="nextPageToken, files(id, name, mimeType, size, modifiedTime, version, properties)",
                 )
                 .execute()
             )
             for f in resp.get("files") or []:
+                raw_props = f.get("properties") or {}
+                props = {str(k): str(v) for k, v in raw_props.items()} if isinstance(raw_props, dict) else {}
                 items.append(
                     DriveRemoteFile(
                         drive_id=str(f["id"]),
@@ -504,6 +598,8 @@ class GoogleDriveNoteinClient(BaseNoteinDriveClient):
                         mime_type=str(f.get("mimeType") or ""),
                         size=int(f.get("size") or 0),
                         modified_time=str(f.get("modifiedTime") or ""),
+                        version=str(f.get("version") or ""),
+                        properties=props,
                     )
                 )
             page_token = resp.get("nextPageToken")
@@ -560,6 +656,7 @@ class GoogleDriveNoteinClient(BaseNoteinDriveClient):
         return extract_archive_meta_from_ranges(
             total_size=remote_file.size,
             fetch_range_fn=lambda s, e: self.fetch_range(remote_file.drive_id, s, e),
+            mime_type=remote_file.mime_type,
         )
 
     def download_file_to_path(self, file_id: str, dest_path: Path) -> None:
@@ -643,6 +740,7 @@ class LocalDirectoryMockClient(BaseNoteinDriveClient):
         return extract_archive_meta_from_ranges(
             total_size=remote_file.size,
             fetch_range_fn=lambda s, e: self._read_local_range(path, s, e),
+            mime_type=remote_file.mime_type,
         )
 
     def download_file_to_path(self, file_id: str, dest_path: Path) -> None:

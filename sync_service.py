@@ -26,11 +26,38 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from drive_client import BaseNoteinDriveClient, DriveRemoteFile
+from drive_client import (
+    BaseNoteinDriveClient,
+    DriveRemoteFile,
+    parse_drive_properties,
+)
 from extract_pdf import NoteinParser, PdfBuilder, sanitize_filename
 
 
 LOGGER = logging.getLogger("notein_sync")
+INDEX_SCHEMA_VERSION = 2
+
+
+def _normalize_parent_id(raw: Any) -> Optional[str]:
+    if raw in (None, "", "null"):
+        return None
+    val = str(raw).strip()
+    return None if val in ("", "null") else val
+
+
+def _item_freshness_key(item: Dict[str, Any]) -> Tuple[int, str, int]:
+    """Clé de tri pour départager d'éventuels doublons de synchronisation d'un même UUID."""
+    meta = item.get("meta") or {}
+    try:
+        lmt = int(meta.get("lastModificationTime") or 0)
+    except (TypeError, ValueError):
+        lmt = 0
+    mod = str(item.get("modified_time") or "")
+    try:
+        ver = int(item.get("version") or 0)
+    except (TypeError, ValueError):
+        ver = 0
+    return (lmt, mod, ver)
 
 
 @dataclass(frozen=True)
@@ -157,6 +184,36 @@ class NoteinSyncService:
         remote_files = self.drive.list_sync_files(folder_id)
         self._reconcile_remote_files(folder_id, remote_files, t0)
 
+    @staticmethod
+    def _merge_drive_properties(
+        rf: DriveRemoteFile,
+        base_kind: str,
+        base_meta: Dict[str, Any],
+        entry_name: Optional[str],
+    ) -> Dict[str, Any]:
+        """
+        Fusionne les métadonnées du ZIP avec les `properties` live Google Drive.
+        Les `properties` Google Drive font toujours autorité (déplacements de dossiers,
+        renommages, mise à la corbeille effectués sans ré-upload du ZIP).
+        """
+        prop_kind, prop_meta = parse_drive_properties(rf)
+        final_kind = prop_kind or base_kind
+        merged_meta = dict(base_meta)
+        merged_meta.update(prop_meta)
+        if "parentId" in merged_meta:
+            merged_meta["parentId"] = _normalize_parent_id(merged_meta["parentId"])
+        return {
+            "drive_id": rf.drive_id,
+            "drive_name": rf.name,
+            "mime_type": rf.mime_type,
+            "size": rf.size,
+            "modified_time": rf.modified_time,
+            "version": rf.version,
+            "kind": final_kind,
+            "entry_name": entry_name,
+            "meta": merged_meta,
+        }
+
     def _reconcile_remote_files(
         self, folder_id: str, remote_files: List[DriveRemoteFile], t0: float
     ) -> None:
@@ -170,10 +227,16 @@ class NoteinSyncService:
                 cached is not None
                 and cached.get("modified_time") == rf.modified_time
                 and cached.get("size") == rf.size
-                and cached.get("kind") in ("note", "folder", "unknown")
+                and cached.get("kind") in ("note", "folder")
             ):
-                # Inchangé sur Drive : réutilisation directe du cache local (0 octet)
-                new_items[rf.drive_id] = cached
+                # Contenu ZIP inchangé : on conserve coverColor/totalPagesCount/pdfInfo
+                # et on réapplique systématiquement les `properties` live de Google Drive (0 octet).
+                new_items[rf.drive_id] = self._merge_drive_properties(
+                    rf=rf,
+                    base_kind=str(cached.get("kind") or "unknown"),
+                    base_meta=dict(cached.get("meta") or {}),
+                    entry_name=cached.get("entry_name"),
+                )
             else:
                 to_inspect.append(rf)
 
@@ -196,29 +259,34 @@ class NoteinSyncService:
                     try:
                         arch = fut.result()
                         total_bytes += arch.bytes_transferred
-                        new_items[rf.drive_id] = {
-                            "drive_id": rf.drive_id,
-                            "drive_name": rf.name,
-                            "mime_type": rf.mime_type,
-                            "size": rf.size,
-                            "modified_time": rf.modified_time,
-                            "kind": arch.kind,
-                            "entry_name": arch.entry_name,
-                            "meta": arch.meta,
-                        }
+                        new_items[rf.drive_id] = self._merge_drive_properties(
+                            rf=rf,
+                            base_kind=arch.kind,
+                            base_meta=arch.meta,
+                            entry_name=arch.entry_name,
+                        )
                     except Exception as exc:
                         LOGGER.warning(
-                            "Inspection ignorée pour '%s' (%s) : %s",
+                            "Inspection ZIP échouée pour '%s' (%s) : %s",
                             rf.name,
                             rf.drive_id,
                             exc,
                         )
-                        # Conserve l'ancienne entrée si elle existait, sinon ignore pour ce tour
-                        if rf.drive_id in old_items:
+                        prop_kind, _ = parse_drive_properties(rf)
+                        if prop_kind in ("note", "folder"):
+                            # Repli propre sur les properties Google Drive seules
+                            new_items[rf.drive_id] = self._merge_drive_properties(
+                                rf=rf,
+                                base_kind=prop_kind,
+                                base_meta={},
+                                entry_name=None,
+                            )
+                        elif rf.drive_id in old_items:
                             new_items[rf.drive_id] = old_items[rf.drive_id]
 
         self._last_sync_bytes = total_bytes
         self._index = {
+            "schema_version": INDEX_SCHEMA_VERSION,
             "folder_id": folder_id,
             "synced_at": datetime.now(timezone.utc).isoformat(),
             "items": new_items,
@@ -252,17 +320,30 @@ class NoteinSyncService:
     def _build_tree_payload(self) -> Dict[str, Any]:
         items: Dict[str, Dict[str, Any]] = self._index.get("items") or {}
 
+        # Étape 0 : Déduplication par UUID Notein (conserve la copie la plus récente
+        # si la sync Android a laissé un ancien fichier avant renommage/déplacement)
+        latest_folders_by_uuid: Dict[str, Dict[str, Any]] = {}
+        latest_notes_by_uuid: Dict[str, Dict[str, Any]] = {}
+
+        for item in items.values():
+            kind = item.get("kind")
+            meta = item.get("meta") or {}
+            uid = str(meta.get("id") or "") or item["drive_id"]
+            if kind == "folder":
+                prev = latest_folders_by_uuid.get(uid)
+                if prev is None or _item_freshness_key(item) > _item_freshness_key(prev):
+                    latest_folders_by_uuid[uid] = item
+            elif kind == "note":
+                prev = latest_notes_by_uuid.get(uid)
+                if prev is None or _item_freshness_key(item) > _item_freshness_key(prev):
+                    latest_notes_by_uuid[uid] = item
+
         # Étape 1 : Collecte des dossiers et détection de la corbeille
         raw_folders: Dict[str, Dict[str, Any]] = {}
         trashed_folder_ids: Set[str] = set()
 
-        for item in items.values():
-            if item.get("kind") != "folder":
-                continue
+        for fid, item in latest_folders_by_uuid.items():
             meta = item.get("meta") or {}
-            fid = str(meta.get("id") or "")
-            if not fid:
-                continue
             if meta.get("inTrashBin"):
                 trashed_folder_ids.add(fid)
                 continue
@@ -271,7 +352,7 @@ class NoteinSyncService:
                 "drive_id": item["drive_id"],
                 "title": str(meta.get("title") or item.get("drive_name") or "Dossier"),
                 "color_hex": _argb_int_to_hex(meta.get("coverColor"), "#64748b"),
-                "parent_id": str(meta.get("parentId") or "") or None,
+                "parent_id": _normalize_parent_id(meta.get("parentId")),
                 "favorite": bool(meta.get("favorite", False)),
                 "last_modification_ms": int(meta.get("lastModificationTime") or 0),
                 "subfolders": [],
@@ -323,13 +404,11 @@ class NoteinSyncService:
         total_notes = 0
         cached_pdfs = 0
 
-        for item in items.values():
-            if item.get("kind") != "note":
-                continue
+        for item in latest_notes_by_uuid.values():
             meta = item.get("meta") or {}
             if meta.get("inTrashBin"):
                 continue
-            pid = str(meta.get("parentId") or "") or None
+            pid = _normalize_parent_id(meta.get("parentId"))
             if pid and pid in trashed_folder_ids:
                 continue
 
@@ -477,6 +556,7 @@ class NoteinSyncService:
 
                 LOGGER.info("Conversion PDF de '%s'...", title)
                 doc = NoteinParser().parse(tmp_db)
+                doc.title = title
                 mode_desc = PdfBuilder(raw_only=False, render_background=True).build(doc, tmp_pdf)
 
                 # Remplacement atomique dans output/ (via fichier temporaire dans le même répertoire)
