@@ -1,6 +1,8 @@
-# Notein Drive → PDF
+# Notein Drive → PDF (`exp/rust` — Édition Haute Performance Rust)
 
-Application locale simple et rapide pour parcourir vos carnets et dossiers **Notein** synchronisés sur Google Drive (`Mon Drive/NoteInDataSync/`) **sans téléchargement préalable**, et convertir n'importe quelle note en **PDF vectoriel** en un seul clic.
+Application locale ultra-rapide (réécrite en **Rust natif multi-cœurs** avec `axum`, `tokio`, `rayon`, `rusqlite` et `lopdf`) pour parcourir vos carnets et dossiers **Notein** synchronisés sur Google Drive (`Mon Drive/NoteInDataSync/`) **sans téléchargement préalable**, et convertir n'importe quelle note en **PDF vectoriel** de manière quasi-instantanée.
+
+> **Branche expérimentale `exp/rust`** : conserve la même interface web (`static/`), la même session Google Drive (`credentials.json` / `token.json`) et les mêmes caches (`cache/`, `output/`) que la branche Python `main`. Vous pouvez basculer librement entre `git checkout exp/rust` et `git checkout main`.
 
 ---
 
@@ -15,13 +17,14 @@ Application locale simple et rapide pour parcourir vos carnets et dossiers **Not
 
 ---
 
-## Installation
+## Compilation (Rust `--release`)
 
 ```powershell
 # Depuis le dossier gemini/
-python -m venv .venv
-.\.venv\Scripts\pip.exe install -r requirements.txt
+cargo build --release
 ```
+
+Le binaire autonome optimisé (`LTO`) est généré dans `gemini\target\release\notein-pdf.exe`.
 
 ---
 
@@ -46,31 +49,32 @@ python -m venv .venv
 
 ## Lancement
 
-- **Méthode rapide (Windows)** : double-cliquez sur **`lancer_app.bat`**.
+- **Méthode rapide (Windows)** : double-cliquez sur **`lancer_app.bat`** (ou votre raccourci Bureau **Notein PDF**, qui utilise automatiquement `target\release\notein-pdf.exe`).
 - **En ligne de commande** :
 
 ```powershell
 # Depuis la racine du projet
-gemini\.venv\Scripts\python.exe gemini\app.py
+gemini\target\release\notein-pdf.exe
 
 # Options utiles
-gemini\.venv\Scripts\python.exe gemini\app.py --port 8765
-gemini\.venv\Scripts\python.exe gemini\app.py --folder NoteInDataSync
-gemini\.venv\Scripts\python.exe gemini\app.py --mock-dir files_examples
+gemini\target\release\notein-pdf.exe --port 8765
+gemini\target\release\notein-pdf.exe --folder NoteInDataSync
+gemini\target\release\notein-pdf.exe --mock-dir files_examples
 ```
 
-Le navigateur s'ouvre automatiquement sur `http://127.0.0.1:8765`. Au premier lancement, cliquez sur **Se connecter à Google Drive** : votre jeton de session sera sauvegardé dans `token.json` et rafraîchi automatiquement.
+Le navigateur s'ouvre automatiquement sur `http://127.0.0.1:8765`.
 
 ---
 
 ## Utilisation CLI directe (fichiers locaux)
 
-Le moteur d'extraction autonome reste utilisable directement en ligne de commande :
+Le binaire inclut également la sous-commande `extract` ultra-rapide :
 
 ```powershell
-gemini\.venv\Scripts\python.exe gemini\extract_pdf.py files_examples
-gemini\.venv\Scripts\python.exe gemini\extract_pdf.py "chemin\vers\note.dbfile" -o gemini\output
-gemini\.venv\Scripts\python.exe gemini\extract_pdf.py files_examples --raw-only
+gemini\target\release\notein-pdf.exe extract files_examples -o gemini\output
+gemini\target\release\notein-pdf.exe extract "chemin\vers\note.dbfile" -o gemini\output
+gemini\target\release\notein-pdf.exe extract files_examples --raw-only
+gemini\target\release\notein-pdf.exe extract files_examples --no-background
 ```
 
 ---

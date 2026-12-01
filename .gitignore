@@ -1,3 +1,6 @@
+# Build Rust
+target/
+
 # Environnements virtuels et caches Python
 .venv/
 venv/
