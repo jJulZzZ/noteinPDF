@@ -1,5 +1,6 @@
 # Build Rust
 target/
+wasm/target/
 
 # Environnements virtuels et caches Python
 .venv/

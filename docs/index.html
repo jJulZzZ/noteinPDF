@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#ffffff" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Notein PDF" />
+  <title>Notein → PDF</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="shortcut icon" href="./icons/favicon.ico" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Barre supérieure -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <img src="./icons/logo.png" alt="Notein PDF" class="brand-logo-img" />
+        </div>
+        <div class="brand-text">
+          <h1>Notein <span class="arrow">→</span> PDF</h1>
+          <span id="syncFolderBadge" class="folder-pill">Mon Drive / NoteInDataSync</span>
+          <span class="wasm-pill" title="Moteur Rust compilé en WebAssembly local">Wasm</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="userChip" class="user-chip hidden">
+          <span class="status-dot" id="onlineDot"></span>
+          <span id="userEmail" class="user-email"></span>
+          <button id="logoutBtn" class="icon-btn" title="Se déconnecter de Google Drive" aria-label="Se déconnecter">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+          </button>
+        </div>
+
+        <button id="settingsBtn" class="btn btn-ghost btn-icon-only" title="Réglages OAuth & Cache local" aria-label="Réglages">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+
+        <button id="refreshBtn" class="btn btn-secondary hidden" title="Synchroniser la liste depuis Google Drive">
+          <svg id="refreshIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10" />
+            <polyline points="1 20 1 14 7 14" />
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+          </svg>
+          <span class="hide-xs">Actualiser</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Bandeau hors ligne -->
+    <div id="offlineBanner" class="offline-banner hidden">
+      <span>Mode hors ligne — les PDF marqués <strong>En cache ⚡</strong> restent téléchargeables immédiatement.</span>
+    </div>
+
+    <!-- Bandeau session expirée (avec arbre en cache visible dessous) -->
+    <div id="reconnectBanner" class="reconnect-banner hidden">
+      <span>Session Google Drive expirée (renouvellement rapide en 1 clic).</span>
+      <button id="bannerLoginBtn" class="btn btn-primary btn-xs">Reconnecter Drive</button>
+    </div>
+
+    <!-- Zone principale -->
+    <main class="main-content">
+      <!-- État 1 : Connexion / Configuration Client ID -->
+      <section id="authCard" class="center-card hidden">
+        <div class="hero-icon" aria-hidden="true">
+          <img src="./icons/logo.png" alt="" style="width:42px;height:42px;object-fit:contain;" />
+        </div>
+
+        <div id="missingClientIdBlock" class="hidden">
+          <h2>Configuration OAuth Google (1 fois)</h2>
+          <p class="muted">
+            Collez votre <strong>Web Client ID</strong> Google Cloud (aucun <code>client_secret</code> requis).
+            Origine à autoriser :
+          </p>
+          <div id="currentOriginBox" class="code-box"></div>
+          <form id="clientIdForm" class="setup-form">
+            <input
+              id="clientIdInput"
+              type="text"
+              class="text-input"
+              placeholder="1234567890-xxxxx.apps.googleusercontent.com"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              required
+            />
+            <button type="submit" class="btn btn-primary btn-lg" style="width:100%">
+              Enregistrer et continuer
+            </button>
+          </form>
+          <p class="muted small">
+            Sauvegardé uniquement dans ce téléphone (<code>localStorage</code>). Consultez <code>README_PWA.md</code> pour la création du Web Client ID (~2 min).
+          </p>
+        </div>
+
+        <div id="readyToLoginBlock" class="hidden">
+          <h2>Connectez votre Google Drive</h2>
+          <p class="muted">
+            Accédez à l'arborescence de vos notes Notein sans téléchargement préalable, puis touchez
+            une note pour la convertir en PDF directement sur votre appareil.
+          </p>
+          <button id="loginBtn" class="btn btn-primary btn-lg">
+            <span>Se connecter à Google Drive</span>
+          </button>
+          <p class="muted small">
+            Accès strictement en <strong>lecture seule</strong> (<code>drive.readonly</code>) au dossier <code>NoteInDataSync</code>.
+          </p>
+        </div>
+      </section>
+
+      <!-- État 2 : Synchronisation initiale -->
+      <section id="loadingState" class="center-card hidden">
+        <div class="spinner spinner-lg"></div>
+        <h2 id="loadingTitle">Synchronisation avec Google Drive…</h2>
+        <p class="muted">Lecture rapide des métadonnées et couleurs de dossiers (aucun carnet téléchargé).</p>
+      </section>
+
+      <!-- État 3 : Erreur -->
+      <section id="errorCard" class="center-card hidden">
+        <div class="hero-icon error-icon" aria-hidden="true">!</div>
+        <h2>Impossible de charger l'arborescence</h2>
+        <p id="errorMessage" class="muted"></p>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+          <button id="retryTreeBtn" class="btn btn-primary">Réessayer</button>
+          <button id="errorAuthBtn" class="btn btn-secondary">Changer de compte</button>
+        </div>
+      </section>
+
+      <!-- État 4 : Explorateur de notes -->
+      <section id="explorerView" class="explorer hidden">
+        <div class="toolbar">
+          <div class="search-wrap">
+            <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input
+              id="searchInput"
+              type="search"
+              placeholder="Rechercher une note ou un dossier…"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+
+          <div class="toolbar-right">
+            <span id="statsLabel" class="stats-text"></span>
+            <div class="btn-group">
+              <button id="expandAllBtn" class="btn btn-xs btn-ghost">Tout déplier</button>
+              <button id="collapseAllBtn" class="btn btn-xs btn-ghost">Tout replier</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="treeContainer" class="tree-card" role="tree" aria-label="Arborescence des notes Notein"></div>
+
+        <div id="emptySearchState" class="empty-state hidden">
+          <p>Aucune note ou dossier ne correspond à votre recherche.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modale Réglages & Cache -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settingsTitle">Réglages & Cache local</h2>
+        <button id="closeSettingsBtn" class="icon-btn" aria-label="Fermer">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="setting-group">
+          <label for="modalClientIdInput">Google Web OAuth Client ID</label>
+          <input
+            id="modalClientIdInput"
+            type="text"
+            class="text-input"
+            placeholder="xxxx.apps.googleusercontent.com"
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+          />
+          <p class="muted small" style="margin-top:6px">
+            Origine JavaScript autorisée : <code id="modalOriginLabel"></code>
+          </p>
+        </div>
+
+        <div class="setting-group cache-box">
+          <div>
+            <strong>Cache hors-ligne (IndexedDB)</strong>
+            <div id="cacheStatsText" class="muted small" style="margin-top:2px">Chargement…</div>
+          </div>
+          <button id="clearCacheBtn" type="button" class="btn btn-secondary btn-xs">Vider les PDF</button>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="saveSettingsBtn" type="button" class="btn btn-primary">Enregistrer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Notifications toast -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
