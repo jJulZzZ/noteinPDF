@@ -3,6 +3,7 @@
 export const memory: WebAssembly.Memory;
 export const __wbg_unpackeddbfile_free: (a: number, b: number) => void;
 export const build_pdf_from_sql_data: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
+export const build_pdf_page_subset_from_sql_data: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => void;
 export const inspect_zip_bytes: (a: number, b: number, c: number, d: number, e: number) => void;
 export const unpack_dbfile_archive: (a: number, b: number, c: number, d: number, e: number) => void;
 export const unpackeddbfile_has_embedded_pdf: (a: number) => number;

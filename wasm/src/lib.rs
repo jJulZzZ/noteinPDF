@@ -453,18 +453,41 @@ pub struct WasmPageInput {
     pub textboxes: Vec<TextBoxInput>,
 }
 
-pub fn build_pdf_from_sql_data_impl(
-    pages_json: &str,
+fn build_notein_pages_from_inputs(
+    page_inputs: Vec<WasmPageInput>,
     packed_blobs: &[u8],
-    embedded_pdf: Option<Vec<u8>>,
-    title: &str,
-    raw_only: bool,
-    render_background: bool,
-) -> Result<Vec<u8>, String> {
-    let page_inputs: Vec<WasmPageInput> = serde_json::from_str(pages_json)
-        .map_err(|e| format!("JSON pages invalide : {}", e))?;
+    subset_indices: Option<&[u32]>,
+) -> Result<Vec<NotePage>, String> {
+    let total_src_pages = page_inputs.len();
+    let mut index_remap: Option<std::collections::HashMap<usize, usize>> = None;
 
-    let mut pages: Vec<NotePage> = page_inputs
+    let selected_inputs: Vec<WasmPageInput> = if let Some(raw_indices) = subset_indices {
+        let mut unique_sorted: Vec<usize> = raw_indices
+            .iter()
+            .map(|&i| i as usize)
+            .filter(|&i| i < total_src_pages)
+            .collect();
+        unique_sorted.sort_unstable();
+        unique_sorted.dedup();
+        if unique_sorted.is_empty() {
+            return Err("Aucune page valide sélectionnée pour l'extraction partielle.".to_string());
+        }
+        let mut map = std::collections::HashMap::with_capacity(unique_sorted.len());
+        let mut slots: Vec<Option<WasmPageInput>> = page_inputs.into_iter().map(Some).collect();
+        let mut picked = Vec::with_capacity(unique_sorted.len());
+        for (new_idx, old_idx) in unique_sorted.into_iter().enumerate() {
+            if let Some(pi) = slots[old_idx].take() {
+                map.insert(old_idx, new_idx);
+                picked.push(pi);
+            }
+        }
+        index_remap = Some(map);
+        picked
+    } else {
+        page_inputs
+    };
+
+    let mut pages: Vec<NotePage> = selected_inputs
         .into_iter()
         .map(|pi| {
             let mut strokes = Vec::with_capacity(pi.json_strokes.len());
@@ -536,7 +559,7 @@ pub fn build_pdf_from_sql_data_impl(
         if pos + 9 > total {
             return Err("Buffer packed_blobs tronqué (en-tête incomplet)".to_string());
         }
-        let page_idx = read_u32_le(packed_blobs, pos) as usize;
+        let orig_page_idx = read_u32_le(packed_blobs, pos) as usize;
         let has_bbox = packed_blobs[pos + 4] != 0;
         let blob_len = read_u32_le(packed_blobs, pos + 5) as usize;
         pos += 9;
@@ -546,12 +569,32 @@ pub fn build_pdf_from_sql_data_impl(
         let blob = &packed_blobs[pos..pos + blob_len];
         pos += blob_len;
 
-        if page_idx < pages.len() {
+        let target_idx_opt = match &index_remap {
+            Some(map) => map.get(&orig_page_idx).copied(),
+            None => (orig_page_idx < pages.len()).then_some(orig_page_idx),
+        };
+
+        if let Some(target_idx) = target_idx_opt {
             if let Some(st) = decode_ink_stroke_blob(blob, has_bbox) {
-                pages[page_idx].strokes.push(st);
+                pages[target_idx].strokes.push(st);
             }
         }
     }
+
+    Ok(pages)
+}
+
+pub fn build_pdf_from_sql_data_impl(
+    pages_json: &str,
+    packed_blobs: &[u8],
+    embedded_pdf: Option<Vec<u8>>,
+    title: &str,
+    raw_only: bool,
+    render_background: bool,
+) -> Result<Vec<u8>, String> {
+    let page_inputs: Vec<WasmPageInput> = serde_json::from_str(pages_json)
+        .map_err(|e| format!("JSON pages invalide : {}", e))?;
+    let pages = build_notein_pages_from_inputs(page_inputs, packed_blobs, None)?;
 
     let doc = NoteinDocument {
         title: title.to_string(),
@@ -563,6 +606,32 @@ pub fn build_pdf_from_sql_data_impl(
     let (pdf_bytes, _desc) = builder
         .build_to_bytes(&doc)
         .map_err(|e| format!("Échec génération PDF : {:#}", e))?;
+
+    Ok(pdf_bytes)
+}
+
+pub fn build_pdf_page_subset_impl(
+    pages_json: &str,
+    packed_blobs: &[u8],
+    embedded_pdf: Option<Vec<u8>>,
+    title: &str,
+    page_indices: &[u32],
+    render_background: bool,
+) -> Result<Vec<u8>, String> {
+    let page_inputs: Vec<WasmPageInput> = serde_json::from_str(pages_json)
+        .map_err(|e| format!("JSON pages invalide : {}", e))?;
+    let pages = build_notein_pages_from_inputs(page_inputs, packed_blobs, Some(page_indices))?;
+
+    let doc = NoteinDocument {
+        title: title.to_string(),
+        embedded_pdf_bytes: embedded_pdf,
+        pages,
+    };
+
+    let builder = PdfBuilder::new(false, render_background);
+    let (pdf_bytes, _desc) = builder
+        .build_to_bytes_pruned(&doc, true)
+        .map_err(|e| format!("Échec extraction partielle PDF : {:#}", e))?;
 
     Ok(pdf_bytes)
 }
@@ -582,6 +651,26 @@ pub fn build_pdf_from_sql_data(
         embedded_pdf,
         title,
         raw_only,
+        render_background,
+    )
+    .map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn build_pdf_page_subset_from_sql_data(
+    pages_json: &str,
+    packed_blobs: &[u8],
+    embedded_pdf: Option<Vec<u8>>,
+    title: &str,
+    page_indices: &[u32],
+    render_background: bool,
+) -> Result<Vec<u8>, JsValue> {
+    build_pdf_page_subset_impl(
+        pages_json,
+        packed_blobs,
+        embedded_pdf,
+        title,
+        page_indices,
         render_background,
     )
     .map_err(js_err)
@@ -679,5 +768,47 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-1.4"));
         assert!(pdf.ends_with(b"%%EOF\n"));
         assert!(pdf.len() > 300);
+    }
+
+    #[test]
+    fn test_build_pdf_subset_pure_notes() {
+        let pages_json = r#"[
+            {"page_id":"p0","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]},
+            {"page_id":"p1","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]},
+            {"page_id":"p2","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]}
+        ]"#;
+
+        let sub = build_pdf_page_subset_impl(pages_json, &[], None, "Subset", &[2, 0, 2], true)
+            .expect("subset pure PDF");
+        let parsed = lopdf::Document::load_mem(&sub).expect("valid PDF");
+        assert_eq!(parsed.get_pages().len(), 2);
+    }
+
+    #[test]
+    fn test_build_pdf_subset_embedded_pruned() {
+        let pages_json_full = r#"[
+            {"page_id":"p0","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]},
+            {"page_id":"p1","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]},
+            {"page_id":"p2","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]}
+        ]"#;
+        let base_pdf = build_pdf_from_sql_data_impl(pages_json_full, &[], None, "Base3", false, true)
+            .expect("base 3p");
+
+        let pages_over_pdf = r#"[
+            {"page_id":"n0","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"PDF","pdf_page_num":0,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]},
+            {"page_id":"n1","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"PDF","pdf_page_num":1,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]},
+            {"page_id":"n2","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"PDF","pdf_page_num":2,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]}
+        ]"#;
+        let sub = build_pdf_page_subset_impl(
+            pages_over_pdf,
+            &[],
+            Some(base_pdf),
+            "Sub1",
+            &[1],
+            true,
+        )
+        .expect("embedded subset");
+        let parsed = lopdf::Document::load_mem(&sub).expect("valid subset PDF");
+        assert_eq!(parsed.get_pages().len(), 1);
     }
 }

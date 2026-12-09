@@ -2,7 +2,9 @@ import { SYNC_FOLDER_NAME } from "./config.js";
 import { getCachedPdfMap, getDriveIndex, saveDriveIndex } from "./cache_idb.js";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
-const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
+const DRIVE_SCOPE_READONLY = "https://www.googleapis.com/auth/drive.readonly";
+const DRIVE_SCOPE_APPDATA = "https://www.googleapis.com/auth/drive.appdata";
+const DRIVE_SCOPE = `${DRIVE_SCOPE_READONLY} ${DRIVE_SCOPE_APPDATA}`;
 const NOTEIN_MIME_NOTE = "application/vnd.notein-apps.dbfile";
 const NOTEIN_MIME_FOLDER = "application/vnd.notein-apps.folders";
 const CLIENT_ID_STORAGE_KEY = "notein_google_client_id_v1";
@@ -43,11 +45,17 @@ function saveStoredSession(session) {
   localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
 }
 
+export function hasAppDataScope(session) {
+  const sc = String(session?.scope || "");
+  return sc.includes("drive.appdata");
+}
+
 export function isSessionValid(session) {
   return Boolean(
     session &&
       session.access_token &&
-      Number(session.expires_at) > Date.now() + 30_000
+      Number(session.expires_at) > Date.now() + 30_000 &&
+      hasAppDataScope(session)
   );
 }
 
@@ -118,6 +126,7 @@ export async function requestGoogleAccessToken(clientId, interactive = true) {
   const session = {
     access_token: tokenResp.access_token,
     expires_at: Date.now() + expiresIn * 1000,
+    scope: tokenResp.scope || DRIVE_SCOPE,
     email,
   };
   saveStoredSession(session);
@@ -618,4 +627,55 @@ export async function downloadDriveFileWithProgress(
     offset += chunk.byteLength;
   }
   return combined.buffer;
+}
+
+export function findFolderById(tree, folderId) {
+  if (!tree || !folderId) return null;
+  function walk(folders) {
+    for (const f of folders) {
+      if (f.id === folderId) return f;
+      const nested = walk(f.subfolders || []);
+      if (nested) return nested;
+    }
+    return null;
+  }
+  return walk(tree.root_folders || []);
+}
+
+export function collectCourseFiles(tree, courseFolderId) {
+  const rootFolder = findFolderById(tree, courseFolderId);
+  if (!rootFolder) return [];
+  const files = [];
+  function walk(folder, relPath) {
+    for (const n of folder.notes || []) {
+      files.push({
+        ...n,
+        folder_path: relPath,
+      });
+    }
+    for (const sub of folder.subfolders || []) {
+      const nextPath = relPath ? `${relPath} / ${sub.title}` : sub.title;
+      walk(sub, nextPath);
+    }
+  }
+  walk(rootFolder, "");
+  return files;
+}
+
+export function findNoteInTree(tree, driveId) {
+  if (!tree || !driveId) return null;
+  for (const n of tree.root_notes || []) {
+    if (n.drive_id === driveId) return n;
+  }
+  function walk(folders) {
+    for (const f of folders) {
+      for (const n of f.notes || []) {
+        if (n.drive_id === driveId) return n;
+      }
+      const subHit = walk(f.subfolders || []);
+      if (subHit) return subHit;
+    }
+    return null;
+  }
+  return walk(tree.root_folders || []);
 }

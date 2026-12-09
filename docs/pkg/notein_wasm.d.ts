@@ -3,6 +3,7 @@
 export function inspect_zip_bytes(zip_bytes: Uint8Array, mime_type: string): string;
 export function unpack_dbfile_archive(dbfile_bytes: Uint8Array, fallback_name: string): UnpackedDbfile;
 export function build_pdf_from_sql_data(pages_json: string, packed_blobs: Uint8Array, embedded_pdf: Uint8Array | null | undefined, title: string, raw_only: boolean, render_background: boolean): Uint8Array;
+export function build_pdf_page_subset_from_sql_data(pages_json: string, packed_blobs: Uint8Array, embedded_pdf: Uint8Array | null | undefined, title: string, page_indices: Uint32Array, render_background: boolean): Uint8Array;
 export class UnpackedDbfile {
   private constructor();
   free(): void;
@@ -21,6 +22,7 @@ export interface InitOutput {
   readonly memory: WebAssembly.Memory;
   readonly __wbg_unpackeddbfile_free: (a: number, b: number) => void;
   readonly build_pdf_from_sql_data: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
+  readonly build_pdf_page_subset_from_sql_data: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => void;
   readonly inspect_zip_bytes: (a: number, b: number, c: number, d: number, e: number) => void;
   readonly unpack_dbfile_archive: (a: number, b: number, c: number, d: number, e: number) => void;
   readonly unpackeddbfile_has_embedded_pdf: (a: number) => number;

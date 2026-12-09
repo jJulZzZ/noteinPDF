@@ -1,7 +1,8 @@
 const DB_NAME = "notein_pwa_v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const META_STORE = "meta_store";
 const PDF_STORE = "pdf_store";
+const STUDY_STORE = "study_store";
 const DRIVE_INDEX_KEY = "drive_index";
 
 let dbPromise = null;
@@ -17,6 +18,9 @@ function openDb() {
       }
       if (!db.objectStoreNames.contains(PDF_STORE)) {
         db.createObjectStore(PDF_STORE, { keyPath: "drive_id" });
+      }
+      if (!db.objectStoreNames.contains(STUDY_STORE)) {
+        db.createObjectStore(STUDY_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -137,4 +141,63 @@ export async function clearDriveIndex() {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+export async function getStudyDoc(key) {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STUDY_STORE, "readonly");
+      const req = tx.objectStore(STUDY_STORE).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function saveStudyDoc(key, val) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STUDY_STORE, "readwrite");
+    tx.objectStore(STUDY_STORE).put(val, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function deleteStudyDoc(key) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STUDY_STORE, "readwrite");
+    tx.objectStore(STUDY_STORE).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getAllStudyDocsByPrefix(prefix) {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const out = [];
+      const tx = db.transaction(STUDY_STORE, "readonly");
+      const req = tx.objectStore(STUDY_STORE).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve(out);
+          return;
+        }
+        if (String(cursor.key).startsWith(prefix)) {
+          out.push({ key: String(cursor.key), value: cursor.value });
+        }
+        cursor.continue();
+      };
+      req.onerror = () => resolve(out);
+    });
+  } catch {
+    return [];
+  }
 }

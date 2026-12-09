@@ -67,7 +67,7 @@ function packStrokeBlobs(blobRecords) {
   return out;
 }
 
-function extractPagesAndBlobsFromSqlite(db) {
+function readSqliteSkeleton(db) {
   const tables = new Set();
   const tblStmt = db.prepare("SELECT name FROM sqlite_master WHERE type='table'");
   while (tblStmt.step()) {
@@ -225,6 +225,144 @@ function extractPagesAndBlobsFromSqlite(db) {
     }
   }
 
+  return { tables, isLayerVisible, orderedPages, pageIdxById };
+}
+
+function inspectDbfilePagesFromSqlite(db) {
+  const { tables, orderedPages, pageIdxById } = readSqliteSkeleton(db);
+  const stats = orderedPages.map((p, idx) => ({
+    page_index: idx,
+    page_id: p.page_id,
+    is_pdf_backed: p.pdf_page_num !== null,
+    pdf_page_num: p.pdf_page_num,
+    stroke_count: 0,
+    stroke_max_ts: 0,
+    stroke_bytes: 0,
+    shape_count: 0,
+    shape_max_ts: 0,
+    quote_count: 0,
+    quote_max_ts: 0,
+    textbox_count: 0,
+    quote_snippets: [],
+  }));
+
+  if (tables.has("StrokeEntity")) {
+    const stmt = db.prepare(
+      "SELECT page_id, COUNT(*), MAX(creation_time), " +
+        "SUM(COALESCE(LENGTH(ink_stroke_blob), LENGTH(record_json), LENGTH(ink_stroke_json), 0)) " +
+        "FROM StrokeEntity GROUP BY page_id"
+    );
+    while (stmt.step()) {
+      const r = stmt.get();
+      const idx = pageIdxById.get(String(r[0]));
+      if (idx === undefined) continue;
+      stats[idx].stroke_count = Number(r[1] || 0);
+      stats[idx].stroke_max_ts = Number(r[2] || 0);
+      stats[idx].stroke_bytes = Number(r[3] || 0);
+    }
+    stmt.free();
+  }
+
+  if (tables.has("ShapeEntity")) {
+    const stmt = db.prepare(
+      "SELECT page_id, COUNT(*), MAX(creation_time) FROM ShapeEntity GROUP BY page_id"
+    );
+    while (stmt.step()) {
+      const r = stmt.get();
+      const idx = pageIdxById.get(String(r[0]));
+      if (idx === undefined) continue;
+      stats[idx].shape_count = Number(r[1] || 0);
+      stats[idx].shape_max_ts = Number(r[2] || 0);
+    }
+    stmt.free();
+  }
+
+  if (tables.has("QuoteEntity")) {
+    let hasTextCol = false;
+    const infoStmt = db.prepare("PRAGMA table_info(QuoteEntity)");
+    while (infoStmt.step()) {
+      if (String(infoStmt.get()[1]).toLowerCase() === "text") hasTextCol = true;
+    }
+    infoStmt.free();
+
+    const stmt = db.prepare(
+      "SELECT page_id, COUNT(*), MAX(creation_time) FROM QuoteEntity GROUP BY page_id"
+    );
+    while (stmt.step()) {
+      const r = stmt.get();
+      const idx = pageIdxById.get(String(r[0]));
+      if (idx === undefined) continue;
+      stats[idx].quote_count = Number(r[1] || 0);
+      stats[idx].quote_max_ts = Number(r[2] || 0);
+    }
+    stmt.free();
+
+    if (hasTextCol) {
+      const tStmt = db.prepare(
+        "SELECT page_id, text FROM QuoteEntity ORDER BY creation_time ASC"
+      );
+      while (tStmt.step()) {
+        const r = tStmt.get();
+        const idx = pageIdxById.get(String(r[0]));
+        if (idx === undefined) continue;
+        const txt = typeof r[1] === "string" ? r[1].trim() : "";
+        if (txt && stats[idx].quote_snippets.length < 15) {
+          stats[idx].quote_snippets.push(txt.slice(0, 180));
+        }
+      }
+      tStmt.free();
+    }
+  }
+
+  if (tables.has("TextBoxEntity")) {
+    const stmt = db.prepare(
+      "SELECT page_id, COUNT(*) FROM TextBoxEntity GROUP BY page_id"
+    );
+    while (stmt.step()) {
+      const r = stmt.get();
+      const idx = pageIdxById.get(String(r[0]));
+      if (idx === undefined) continue;
+      stats[idx].textbox_count = Number(r[1] || 0);
+    }
+    stmt.free();
+  }
+
+  return stats.map((st, idx) => {
+    const p = orderedPages[idx];
+    const hash = [
+      p.pdf_page_num ?? "none",
+      p.rotation_quarter_turns,
+      p.padding.map((v) => Math.round(v * 10)).join(","),
+      st.stroke_count,
+      st.stroke_max_ts,
+      st.stroke_bytes,
+      st.shape_count,
+      st.shape_max_ts,
+      st.quote_count,
+      st.quote_max_ts,
+      st.textbox_count,
+      p.paper_style.style_type || "",
+    ].join(":");
+    return {
+      page_index: st.page_index,
+      page_id: st.page_id,
+      hash,
+      is_pdf_backed: st.is_pdf_backed,
+      pdf_page_num: st.pdf_page_num,
+      stroke_count: st.stroke_count,
+      quote_count: st.quote_count,
+      shape_count: st.shape_count,
+      quote_snippets: st.quote_snippets,
+    };
+  });
+}
+
+function extractPagesAndBlobsFromSqlite(db, onlyPageIndices = null) {
+  const { tables, isLayerVisible, orderedPages, pageIdxById } = readSqliteSkeleton(db);
+  const filterSet =
+    onlyPageIndices && onlyPageIndices.length > 0 ? new Set(onlyPageIndices) : null;
+  const pageAllowed = (idx) => idx !== undefined && (!filterSet || filterSet.has(idx));
+
   const blobRecords = [];
 
   if (tables.has("StrokeEntity")) {
@@ -235,7 +373,7 @@ function extractPagesAndBlobsFromSqlite(db) {
     while (sStmt.step()) {
       const r = sStmt.get();
       const pageIdx = pageIdxById.get(String(r[0]));
-      if (pageIdx === undefined) continue;
+      if (!pageAllowed(pageIdx)) continue;
       const layerId = r[1] ? String(r[1]) : "";
       if (!isLayerVisible(layerId)) continue;
 
@@ -266,7 +404,7 @@ function extractPagesAndBlobsFromSqlite(db) {
     while (shStmt.step()) {
       const r = shStmt.get();
       const pageIdx = pageIdxById.get(String(r[0]));
-      if (pageIdx === undefined) continue;
+      if (!pageAllowed(pageIdx)) continue;
       const layerId = r[5] ? String(r[5]) : "";
       if (!isLayerVisible(layerId)) continue;
 
@@ -312,7 +450,7 @@ function extractPagesAndBlobsFromSqlite(db) {
     while (qStmt.step()) {
       const r = qStmt.get();
       const pageIdx = pageIdxById.get(String(r[0]));
-      if (pageIdx === undefined) continue;
+      if (!pageAllowed(pageIdx)) continue;
       const layerId = r[4] ? String(r[4]) : "";
       if (!isLayerVisible(layerId)) continue;
 
@@ -360,7 +498,7 @@ function extractPagesAndBlobsFromSqlite(db) {
     while (tbStmt.step()) {
       const r = tbStmt.get();
       const pageIdx = pageIdxById.get(String(r[0]));
-      if (pageIdx === undefined) continue;
+      if (!pageAllowed(pageIdx)) continue;
       const layerId = r[5] ? String(r[5]) : "";
       if (!isLayerVisible(layerId)) continue;
       const text = typeof r[1] === "string" ? r[1] : "";
@@ -458,6 +596,120 @@ self.onmessage = async (event) => {
       const durationMs = Math.round(performance.now() - t0);
       self.postMessage(
         { id, ok: true, pdfBytes, durationMs, title },
+        [pdfBytes.buffer]
+      );
+      return;
+    }
+
+    if (type === "INSPECT_DBFILE_PAGES") {
+      const unpacked = wasmMod.unpack_dbfile_archive(
+        new Uint8Array(msg.buffer),
+        msg.fileName || "document.dbfile"
+      );
+      let title = unpacked.title;
+      if (msg.title && msg.title.trim()) {
+        title = msg.title.trim();
+      }
+      const hasEmbeddedPdf = unpacked.has_embedded_pdf;
+      const sqliteBytes = unpacked.take_sqlite_bytes();
+      unpacked.free();
+
+      if (!sqliteBytes) {
+        self.postMessage({
+          id,
+          ok: true,
+          title,
+          pageCount: 0,
+          hasEmbeddedPdf,
+          pages: [],
+        });
+        return;
+      }
+
+      let db = null;
+      let pages = [];
+      try {
+        db = new SQL.Database(sqliteBytes);
+        pages = inspectDbfilePagesFromSqlite(db);
+      } finally {
+        if (db) db.close();
+      }
+
+      self.postMessage({
+        id,
+        ok: true,
+        title,
+        pageCount: pages.length,
+        hasEmbeddedPdf,
+        pages,
+      });
+      return;
+    }
+
+    if (type === "EXTRACT_PDF_SUBSET") {
+      const t0 = performance.now();
+      const unpacked = wasmMod.unpack_dbfile_archive(
+        new Uint8Array(msg.buffer),
+        msg.fileName || "document.dbfile"
+      );
+      let title = unpacked.title;
+      if (msg.title && msg.title.trim()) {
+        title = msg.title.trim();
+      }
+      const embeddedPdf = unpacked.take_embedded_pdf_bytes();
+      const sqliteBytes = unpacked.take_sqlite_bytes();
+      unpacked.free();
+
+      const requested = Array.isArray(msg.pageIndices)
+        ? msg.pageIndices.map((n) => Number(n) | 0).filter((n) => n >= 0)
+        : [];
+      const u32Indices = new Uint32Array(requested);
+
+      if (!sqliteBytes && embeddedPdf) {
+        const durationMs = Math.round(performance.now() - t0);
+        self.postMessage(
+          {
+            id,
+            ok: true,
+            pdfBytes: embeddedPdf,
+            pageCount: requested.length,
+            pageIndices: requested,
+            durationMs,
+            title,
+          },
+          [embeddedPdf.buffer]
+        );
+        return;
+      }
+
+      let db = null;
+      let extracted;
+      try {
+        db = new SQL.Database(sqliteBytes);
+        extracted = extractPagesAndBlobsFromSqlite(db, requested);
+      } finally {
+        if (db) db.close();
+      }
+
+      const pdfBytes = wasmMod.build_pdf_page_subset_from_sql_data(
+        JSON.stringify(extracted.pages),
+        extracted.packedBlobs,
+        embeddedPdf ?? undefined,
+        title,
+        u32Indices,
+        true
+      );
+      const durationMs = Math.round(performance.now() - t0);
+      self.postMessage(
+        {
+          id,
+          ok: true,
+          pdfBytes,
+          pageCount: requested.length,
+          pageIndices: requested,
+          durationMs,
+          title,
+        },
         [pdfBytes.buffer]
       );
       return;

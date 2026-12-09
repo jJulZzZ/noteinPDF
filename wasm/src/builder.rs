@@ -21,6 +21,14 @@ impl PdfBuilder {
     }
 
     pub fn build_to_bytes(&self, doc: &NoteinDocument) -> Result<(Vec<u8>, String)> {
+        self.build_to_bytes_pruned(doc, false)
+    }
+
+    pub fn build_to_bytes_pruned(
+        &self,
+        doc: &NoteinDocument,
+        prune_unused: bool,
+    ) -> Result<(Vec<u8>, String)> {
         if self.raw_only {
             if let Some(ref raw_pdf) = doc.embedded_pdf_bytes {
                 return Ok((
@@ -31,7 +39,7 @@ impl PdfBuilder {
         }
 
         if let Some(ref raw_pdf) = doc.embedded_pdf_bytes {
-            return self.build_from_embedded_pdf(doc, raw_pdf);
+            return self.build_from_embedded_pdf(doc, raw_pdf, prune_unused);
         }
 
         if doc.pages.is_empty() {
@@ -154,6 +162,7 @@ impl PdfBuilder {
         &self,
         doc: &NoteinDocument,
         raw_pdf: &[u8],
+        prune_unused: bool,
     ) -> Result<(Vec<u8>, String)> {
         if doc.pages.is_empty() {
             return Ok((
@@ -328,7 +337,11 @@ impl PdfBuilder {
             pages_dict.remove(b"Parent");
         }
 
-        let mut out_buf = Vec::with_capacity(raw_pdf.len() + 131_072);
+        if prune_unused {
+            pdf.prune_objects();
+        }
+
+        let mut out_buf = Vec::with_capacity(if prune_unused { 65_536 } else { raw_pdf.len() + 131_072 });
         pdf.save_to(&mut out_buf)
             .context("Échec de la sérialisation du PDF modifié")?;
 

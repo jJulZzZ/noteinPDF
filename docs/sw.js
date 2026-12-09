@@ -1,4 +1,4 @@
-const CACHE_NAME = "notein-pwa-v1";
+const CACHE_NAME = "notein-study-pwa-v2";
 
 const PRECACHE_ASSETS = [
   "./",
@@ -8,12 +8,22 @@ const PRECACHE_ASSETS = [
   "./config.js",
   "./drive_pwa.js",
   "./cache_idb.js",
+  "./appdata_sync.js",
+  "./gemini_client.js",
+  "./sommaire_engine.js",
+  "./study_agent.js",
+  "./study_widgets.js",
+  "./markdown_katex.js",
+  "./pdf_preview_modal.js",
   "./worker.js",
   "./manifest.webmanifest",
   "./pkg/notein_wasm.js",
   "./pkg/notein_wasm_bg.wasm",
   "./vendor/sql-wasm.js",
   "./vendor/sql-wasm.wasm",
+  "./vendor/katex/katex.min.js",
+  "./vendor/katex/katex.min.css",
+  "./vendor/marked/marked.esm.js",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
   "./icons/logo.png",
@@ -46,19 +56,20 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
 
-  // Ne jamais intercepter les appels Google Drive / Identity Services / autres origines
+  // Ne jamais intercepter Google Drive, Identity Services, ni l'API Gemini
   if (url.origin !== self.location.origin) {
     return;
   }
 
   const pathname = url.pathname;
-  const isImmutableBinary =
+  const isImmutableOrLazyAsset =
     pathname.endsWith(".wasm") ||
+    pathname.endsWith(".woff2") ||
     pathname.endsWith(".png") ||
-    pathname.endsWith(".ico");
+    pathname.endsWith(".ico") ||
+    pathname.includes("/vendor/pdfjs/");
 
-  if (isImmutableBinary) {
-    // Cache-first pour les binaires WebAssembly et les icônes
+  if (isImmutableOrLazyAsset) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;
@@ -74,7 +85,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first pour HTML / JS / CSS afin de récupérer les mises à jour GitHub Pages dès qu'en ligne
   event.respondWith(
     fetch(req)
       .then((resp) => {

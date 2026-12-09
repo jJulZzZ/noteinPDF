@@ -6,13 +6,15 @@
   <meta name="theme-color" content="#ffffff" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-title" content="Notein PDF" />
-  <title>Notein → PDF</title>
+  <meta name="apple-mobile-web-app-title" content="Notein Study" />
+  <title>Notein Study AI → PDF & Révisions</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/png" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="shortcut icon" href="./icons/favicon.ico" />
+  <link rel="stylesheet" href="./vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="./styles.css" />
+  <script defer src="./vendor/katex/katex.min.js"></script>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -21,14 +23,25 @@
     <header class="topbar">
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">
-          <img src="./icons/logo.png" alt="Notein PDF" class="brand-logo-img" />
+          <img src="./icons/logo.png" alt="Notein Study" class="brand-logo-img" />
         </div>
         <div class="brand-text">
-          <h1>Notein <span class="arrow">→</span> PDF</h1>
+          <h1>Notein <span class="arrow">→</span> Study</h1>
           <span id="syncFolderBadge" class="folder-pill">Mon Drive / NoteInDataSync</span>
-          <span class="wasm-pill" title="Moteur Rust compilé en WebAssembly local">Wasm</span>
+          <span id="cloudSyncPill" class="sync-pill hidden" title="Synchronisation appDataFolder">Cloud ✓</span>
         </div>
       </div>
+
+      <!-- Navigation Desktop -->
+      <nav id="desktopNav" class="desktop-tabs hidden" aria-label="Navigation principale">
+        <button class="nav-tab active" data-tab="files" type="button">Fichiers</button>
+        <button class="nav-tab" data-tab="sommaires" type="button">
+          <span>Sommaires</span>
+          <span id="sommaireBadgeNav" class="nav-dot hidden"></span>
+        </button>
+        <button class="nav-tab" data-tab="chat" type="button">Chat IA</button>
+        <button class="nav-tab" data-tab="revisions" type="button">Révisions</button>
+      </nav>
 
       <div class="topbar-actions">
         <div id="userChip" class="user-chip hidden">
@@ -43,7 +56,7 @@
           </button>
         </div>
 
-        <button id="settingsBtn" class="btn btn-ghost btn-icon-only" title="Réglages OAuth & Cache local" aria-label="Réglages">
+        <button id="settingsBtn" class="btn btn-ghost btn-icon-only" title="Réglages API, OAuth & Cache" aria-label="Réglages">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
@@ -61,14 +74,12 @@
       </div>
     </header>
 
-    <!-- Bandeau hors ligne -->
+    <!-- Bandeaux -->
     <div id="offlineBanner" class="offline-banner hidden">
-      <span>Mode hors ligne — les PDF marqués <strong>En cache ⚡</strong> restent téléchargeables immédiatement.</span>
+      <span>Mode hors ligne — PDF <strong>En cache ⚡</strong> et sommaires locaux accessibles.</span>
     </div>
-
-    <!-- Bandeau session expirée (avec arbre en cache visible dessous) -->
     <div id="reconnectBanner" class="reconnect-banner hidden">
-      <span>Session Google Drive expirée (renouvellement rapide en 1 clic).</span>
+      <span>Autorisation Google Drive à renouveler (lecture + sauvegarde Study AI).</span>
       <button id="bannerLoginBtn" class="btn btn-primary btn-xs">Reconnecter Drive</button>
     </div>
 
@@ -102,31 +113,27 @@
               Enregistrer et continuer
             </button>
           </form>
-          <p class="muted small">
-            Sauvegardé uniquement dans ce téléphone (<code>localStorage</code>). Consultez <code>README_PWA.md</code> pour la création du Web Client ID (~2 min).
-          </p>
         </div>
 
         <div id="readyToLoginBlock" class="hidden">
           <h2>Connectez votre Google Drive</h2>
           <p class="muted">
-            Accédez à l'arborescence de vos notes Notein sans téléchargement préalable, puis touchez
-            une note pour la convertir en PDF directement sur votre appareil.
+            Convertissez vos notes Notein en PDF, indexez vos cours en Sommaires intelligents et révisez avec l'IA.
           </p>
           <button id="loginBtn" class="btn btn-primary btn-lg">
             <span>Se connecter à Google Drive</span>
           </button>
           <p class="muted small">
-            Accès strictement en <strong>lecture seule</strong> (<code>drive.readonly</code>) au dossier <code>NoteInDataSync</code>.
+            Accès <code>drive.readonly</code> sur <code>NoteInDataSync</code> + stockage isolé <code>drive.appdata</code> pour vos sommaires et chats.
           </p>
         </div>
       </section>
 
-      <!-- État 2 : Synchronisation initiale -->
+      <!-- État 2 : Chargement -->
       <section id="loadingState" class="center-card hidden">
         <div class="spinner spinner-lg"></div>
         <h2 id="loadingTitle">Synchronisation avec Google Drive…</h2>
-        <p class="muted">Lecture rapide des métadonnées et couleurs de dossiers (aucun carnet téléchargé).</p>
+        <p class="muted">Lecture légère des métadonnées et de votre espace Study AI.</p>
       </section>
 
       <!-- État 3 : Erreur -->
@@ -140,8 +147,8 @@
         </div>
       </section>
 
-      <!-- État 4 : Explorateur de notes -->
-      <section id="explorerView" class="explorer hidden">
+      <!-- ==================== ONGLET 1 : FICHIERS ==================== -->
+      <section id="tabFilesView" class="tab-panel hidden">
         <div class="toolbar">
           <div class="search-wrap">
             <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -160,10 +167,14 @@
           <div class="toolbar-right">
             <span id="statsLabel" class="stats-text"></span>
             <div class="btn-group">
-              <button id="expandAllBtn" class="btn btn-xs btn-ghost">Tout déplier</button>
-              <button id="collapseAllBtn" class="btn btn-xs btn-ghost">Tout replier</button>
+              <button id="expandAllBtn" class="btn btn-xs btn-ghost">Déplier</button>
+              <button id="collapseAllBtn" class="btn btn-xs btn-ghost">Replier</button>
             </div>
           </div>
+        </div>
+
+        <div id="pinnedHintBanner" class="hint-strip">
+          <span>Astuce : touchez l'étoile <strong>★</strong> d'un dossier pour le désigner comme <strong>Cours</strong> à indexer par l'IA.</span>
         </div>
 
         <div id="treeContainer" class="tree-card" role="tree" aria-label="Arborescence des notes Notein"></div>
@@ -172,18 +183,211 @@
           <p>Aucune note ou dossier ne correspond à votre recherche.</p>
         </div>
       </section>
+
+      <!-- ==================== ONGLET 2 : SOMMAIRES ==================== -->
+      <section id="tabSommairesView" class="tab-panel hidden">
+        <div id="sommairesEmptyCourses" class="center-card hidden">
+          <h2>Aucun cours sélectionné</h2>
+          <p class="muted">
+            Ouvrez l'onglet <strong>Fichiers</strong> et cliquez sur l'étoile <strong>☆</strong> à droite d'un dossier de cours pour commencer son Sommaire intelligent.
+          </p>
+          <button id="goToFilesPinBtn" class="btn btn-primary" type="button">Choisir mes cours</button>
+        </div>
+
+        <div id="sommairesWorkspace" class="hidden">
+          <div class="course-bar card-surface">
+            <div class="course-bar-left">
+              <label for="sommaireCourseSelect" class="sr-only">Cours actif</label>
+              <select id="sommaireCourseSelect" class="select-input"></select>
+              <span id="sommaireStalenessBadge" class="status-pill">À jour</span>
+            </div>
+            <div class="course-bar-actions">
+              <label class="inline-label" title="Mise à jour automatique au lancement si des fichiers ont changé">
+                Auto :
+                <select id="autoUpdateHoursSelect" class="select-input select-sm">
+                  <option value="0">Manuel</option>
+                  <option value="6">Toutes les 6h</option>
+                  <option value="12">Toutes les 12h</option>
+                  <option value="24">Toutes les 24h</option>
+                </select>
+              </label>
+              <button id="updateSommaireBtn" class="btn btn-primary btn-xs" type="button">Mettre à jour</button>
+              <button id="exportSommaireMdBtn" class="btn btn-secondary btn-xs" type="button">Export .md</button>
+              <button id="unpinCourseBtn" class="btn btn-ghost btn-xs" type="button" title="Retirer ce dossier des cours suivis">Retirer</button>
+            </div>
+          </div>
+
+          <div id="sommaireProgressBox" class="progress-banner hidden">
+            <span class="spinner"></span>
+            <span id="sommaireProgressText">Analyse incrémentale…</span>
+          </div>
+
+          <div id="sommaireTreeContainer" class="sommaire-list"></div>
+        </div>
+      </section>
+
+      <!-- ==================== ONGLET 3 : CHAT IA ==================== -->
+      <section id="tabChatView" class="tab-panel chat-panel hidden">
+        <div id="chatNoCourseCard" class="center-card hidden">
+          <h2>Épinglez un cours pour discuter</h2>
+          <p class="muted">
+            Sélectionnez au moins un dossier de cours dans <strong>Fichiers</strong> et indexez son sommaire dans <strong>Sommaires</strong>.
+          </p>
+          <button id="chatGoToFilesBtn" class="btn btn-primary" type="button">Aller dans Fichiers</button>
+        </div>
+
+        <div id="chatWorkspace" class="chat-workspace hidden">
+          <div class="chat-header card-surface">
+            <div class="chat-controls-row">
+              <select id="chatCourseSelect" class="select-input select-sm" title="Cours principal"></select>
+              <select id="chatModelSelect" class="select-input select-sm" title="Modèle Gemini"></select>
+              <button id="multiCourseToggleBtn" class="btn btn-ghost btn-xs" type="button">+ Autres cours</button>
+            </div>
+            <div class="chat-controls-row" style="justify-content:space-between">
+              <div class="thread-controls">
+                <select id="chatThreadSelect" class="select-input select-sm" title="Conversations sauvegardées"></select>
+                <button id="newThreadBtn" class="btn btn-secondary btn-xs" type="button">+ Nouveau</button>
+              </div>
+              <div class="context-controls">
+                <span id="contextMeterPill" class="context-pill" title="Tokens du contexte actuel">0 / 1M</span>
+                <button id="compactThreadBtn" class="btn btn-ghost btn-xs" type="button" title="Résumer les anciens tours et libérer du contexte">Compacter</button>
+              </div>
+            </div>
+            <div id="extraCoursesPanel" class="extra-courses hidden"></div>
+          </div>
+
+          <div id="chatMessagesContainer" class="chat-messages"></div>
+
+          <div id="chatToolStatusBar" class="tool-status-bar hidden">
+            <span class="spinner"></span>
+            <span id="chatToolStatusText"></span>
+          </div>
+
+          <form id="chatInputForm" class="chat-composer card-surface">
+            <textarea
+              id="chatTextarea"
+              rows="2"
+              placeholder="Pose une question sur ton cours, demande une démo, une fiche ou un QCM…"
+            ></textarea>
+            <div class="composer-actions">
+              <button id="chatStopBtn" class="btn btn-secondary btn-xs hidden" type="button">Arrêter</button>
+              <button id="chatSendBtn" class="btn btn-primary" type="submit">Envoyer</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- ==================== ONGLET 4 : RÉVISIONS ==================== -->
+      <section id="tabRevisionsView" class="tab-panel hidden">
+        <div id="revNoCourseCard" class="center-card hidden">
+          <h2>Aucun cours actif</h2>
+          <p class="muted">Épinglez d'abord un cours dans l'onglet <strong>Fichiers</strong>.</p>
+        </div>
+
+        <div id="revWorkspace" class="hidden">
+          <div class="course-bar card-surface">
+            <div class="course-bar-left">
+              <select id="revCourseSelect" class="select-input select-sm"></select>
+              <select id="revModelSelect" class="select-input select-sm" title="Modèle Gemini pour les actions"></select>
+            </div>
+            <div class="subtab-pills" role="tablist">
+              <button class="subtab-btn active" data-revtab="quiz" type="button">QCM</button>
+              <button class="subtab-btn" data-revtab="sheets" type="button">Fiches &amp; Cartes</button>
+              <button class="subtab-btn" data-revtab="recap" type="button">Dernier cours</button>
+              <button class="subtab-btn" data-revtab="plan" type="button">Plan</button>
+            </div>
+          </div>
+
+          <!-- Bandeau points à renforcer -->
+          <div id="weakTopicsStrip" class="weak-strip hidden"></div>
+
+          <!-- Sous-vue QCM -->
+          <div id="revSubQuiz" class="rev-subpanel"></div>
+          <!-- Sous-vue Fiches & Flashcards -->
+          <div id="revSubSheets" class="rev-subpanel hidden"></div>
+          <!-- Sous-vue Résumé du dernier cours -->
+          <div id="revSubRecap" class="rev-subpanel hidden"></div>
+          <!-- Sous-vue Plan de révision -->
+          <div id="revSubPlan" class="rev-subpanel hidden"></div>
+        </div>
+      </section>
     </main>
+
+    <!-- Barre de navigation mobile en bas -->
+    <nav id="mobileBottomNav" class="bottom-nav hidden" aria-label="Navigation mobile">
+      <button class="bottom-nav-btn active" data-tab="files" type="button">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        <span>Fichiers</span>
+      </button>
+      <button class="bottom-nav-btn" data-tab="sommaires" type="button">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+        <span>Sommaires</span>
+      </button>
+      <button class="bottom-nav-btn" data-tab="chat" type="button">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>Chat IA</span>
+      </button>
+      <button class="bottom-nav-btn" data-tab="revisions" type="button">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+        <span>Révisions</span>
+      </button>
+    </nav>
   </div>
 
-  <!-- Modale Réglages & Cache -->
+  <!-- Modale Aperçu PDF.js sur page citée -->
+  <div id="pdfPreviewModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pdfModalTitle">
+    <div class="modal-card modal-pdf">
+      <div class="modal-header">
+        <h2 id="pdfModalTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Aperçu PDF</h2>
+        <div class="pdf-modal-toolbar">
+          <button id="pdfModalPrevBtn" class="btn btn-xs btn-secondary" type="button">◀</button>
+          <span id="pdfModalPageLabel" class="stats-text">Page 1</span>
+          <button id="pdfModalNextBtn" class="btn btn-xs btn-secondary" type="button">▶</button>
+          <button id="pdfModalZoomOutBtn" class="btn btn-xs btn-ghost" type="button">−</button>
+          <button id="pdfModalZoomInBtn" class="btn btn-xs btn-ghost" type="button">+</button>
+          <button id="pdfModalDownloadBtn" class="btn btn-xs btn-primary" type="button">PDF complet</button>
+          <button id="pdfModalCloseBtn" class="icon-btn" type="button" aria-label="Fermer">✕</button>
+        </div>
+      </div>
+      <div class="pdf-modal-body">
+        <p id="pdfModalStatus" class="muted">Chargement…</p>
+        <canvas id="pdfModalCanvas" class="pdf-preview-canvas hidden"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modale Réglages (OAuth + Gemini API Key + Modèles + Cache) -->
   <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="modal-card">
       <div class="modal-header">
-        <h2 id="settingsTitle">Réglages & Cache local</h2>
+        <h2 id="settingsTitle">Réglages &amp; API Gemini</h2>
         <button id="closeSettingsBtn" class="icon-btn" aria-label="Fermer">✕</button>
       </div>
 
       <div class="modal-body">
+        <div class="setting-group">
+          <label for="modalGeminiKeyInput">Clé API Google Gemini (AI Studio)</label>
+          <div style="display:flex;gap:8px">
+            <input
+              id="modalGeminiKeyInput"
+              type="password"
+              class="text-input"
+              placeholder="AIza..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="refreshModelsBtn" type="button" class="btn btn-secondary btn-xs" style="white-space:nowrap">Charger modèles</button>
+          </div>
+          <p class="muted small" style="margin-top:6px">
+            Stockée uniquement dans ce navigateur. Restreignable en HTTP Referrer à : <code id="modalReferrerLabel"></code>
+          </p>
+        </div>
+
+        <div class="setting-group">
+          <label for="modalSommaireModelSelect">Modèle pour les Sommaires (dynamique)</label>
+          <select id="modalSommaireModelSelect" class="select-input" style="width:100%"></select>
+        </div>
+
         <div class="setting-group">
           <label for="modalClientIdInput">Google Web OAuth Client ID</label>
           <input
@@ -202,7 +406,15 @@
 
         <div class="setting-group cache-box">
           <div>
-            <strong>Cache hors-ligne (IndexedDB)</strong>
+            <strong>Synchronisation Study AI (appDataFolder)</strong>
+            <div id="cloudSyncStatusText" class="muted small" style="margin-top:2px">Inactif</div>
+          </div>
+          <button id="forceCloudSyncBtn" type="button" class="btn btn-secondary btn-xs">Sync Drive</button>
+        </div>
+
+        <div class="setting-group cache-box">
+          <div>
+            <strong>Cache PDF hors-ligne (IndexedDB)</strong>
             <div id="cacheStatsText" class="muted small" style="margin-top:2px">Chargement…</div>
           </div>
           <button id="clearCacheBtn" type="button" class="btn btn-secondary btn-xs">Vider les PDF</button>
@@ -215,7 +427,6 @@
     </div>
   </div>
 
-  <!-- Notifications toast -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
   <script type="module" src="./app.js"></script>
