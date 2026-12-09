@@ -9,8 +9,8 @@ use serde_json::Value;
 use zip::ZipArchive;
 
 use super::models::{
-    argb32_to_rgba, NotePage, NoteinDocument, PaperStyleParams, QuoteData, ShapeData, TextBoxData,
-    PDF_EOF_MARKER, PDF_MAGIC, SQLITE_MAGIC, ZIP_MAGIC,
+    argb32_to_rgba, ImageOverlayData, NotePage, NoteinDocument, PaperStyleParams, QuoteData,
+    ShapeData, TextBoxData, PDF_EOF_MARKER, PDF_MAGIC, SQLITE_MAGIC, ZIP_MAGIC,
 };
 use super::protobuf::{decode_ink_stroke_blob, decode_record_json_stroke};
 
@@ -38,19 +38,30 @@ pub fn parse_dbfile(file_path: &Path) -> Result<NoteinDocument> {
     let mut pdf_entry: Option<String> = None;
     let mut fallback_pdf_entry: Option<String> = None;
     let mut has_meta_json = false;
+    let mut image_entries: Vec<String> = Vec::new();
 
     for i in 0..zf.len() {
         let name = zf.by_index_raw(i)?.name().to_string();
         let base = name.rsplit('/').next().unwrap_or(&name);
+        let lower = base.to_ascii_lowercase();
         if base.starts_with("note_database_") && base.ends_with("_db") {
             db_entry = Some(name);
         } else if base == "note_meta.json" {
             has_meta_json = true;
-        } else if base.to_ascii_lowercase().ends_with(".pdf") {
+        } else if lower.ends_with(".pdf") {
             if base.starts_with("note_pdf_") {
                 pdf_entry = Some(name);
             } else if fallback_pdf_entry.is_none() {
                 fallback_pdf_entry = Some(name);
+            }
+        } else if base.starts_with("note_local_uri_theme_")
+            || base.starts_with("note_image_")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".png")
+        {
+            if !base.starts_with("folder_tn_") && !base.starts_with("note_tn_") {
+                image_entries.push(name);
             }
         }
     }
@@ -103,11 +114,23 @@ pub fn parse_dbfile(file_path: &Path) -> Result<NoteinDocument> {
         None
     };
 
+    let mut image_assets: HashMap<String, Vec<u8>> = HashMap::new();
+    for img_name in &image_entries {
+        if let Ok(mut entry) = zf.by_name(img_name) {
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                let base = img_name.rsplit('/').next().unwrap_or(img_name).to_string();
+                image_assets.insert(base, buf);
+            }
+        }
+    }
+
     let mut doc = NoteinDocument {
         source_path: file_path.to_path_buf(),
         note_id,
         title,
         embedded_pdf_bytes,
+        image_assets,
         pages: Vec::new(),
         warnings,
     };
@@ -330,6 +353,7 @@ fn parse_sqlite_bytes(db_bytes: &[u8], doc: &mut NoteinDocument) -> Result<()> {
 
             let theme_type = theme.get("type").and_then(Value::as_str).unwrap_or("");
             let mut pdf_page_num: Option<usize> = None;
+            let mut bg_image_uri: Option<String> = None;
             let mut bg_rgba = (1.0f32, 1.0f32, 1.0f32, 1.0f32);
             let mut paper_style = PaperStyleParams::default();
 
@@ -340,6 +364,19 @@ fn parse_sqlite_bytes(db_bytes: &[u8], doc: &mut NoteinDocument) -> Result<()> {
                     }
                 }
             } else {
+                if theme_type.ends_with("LocalUriPaperTheme") {
+                    bg_image_uri = theme
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            theme
+                                .get("tnUri")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(str::to_string);
+                }
                 if let Some(c) = theme
                     .get("baseTheme")
                     .and_then(|bt| bt.get("color"))
@@ -380,12 +417,14 @@ fn parse_sqlite_bytes(db_bytes: &[u8], doc: &mut NoteinDocument) -> Result<()> {
                         .unwrap_or("")
                         .to_string(),
                     pdf_page_num,
+                    bg_image_uri,
                     bg_rgba,
                     paper_style,
                     strokes: Vec::new(),
                     shapes: Vec::new(),
                     quotes: Vec::new(),
                     textboxes: Vec::new(),
+                    images: Vec::new(),
                 },
             );
         }
@@ -586,6 +625,60 @@ fn parse_sqlite_bytes(db_bytes: &[u8], doc: &mut NoteinDocument) -> Result<()> {
                     (0.0, 0.0, 0.0, 0.0)
                 },
                 bounds,
+            });
+        }
+    }
+
+    // Images (ImageEntity)
+    if tables.contains("ImageEntity") {
+        let mut stmt = conn.prepare(
+            "SELECT page_id, uri, layer_id, bounds, rotation, left, top, right, bottom \
+             FROM ImageEntity ORDER BY creation_time ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let pid: String = row.get(0)?;
+            let Some(page) = pages_map.get_mut(&pid) else {
+                continue;
+            };
+            let layer_id: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            if !is_layer_visible(&layer_id) {
+                continue;
+            }
+            let uri: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+            if uri.is_empty() {
+                continue;
+            }
+            let bounds_opt = match (
+                row.get::<_, Option<f64>>(5)?,
+                row.get::<_, Option<f64>>(6)?,
+                row.get::<_, Option<f64>>(7)?,
+                row.get::<_, Option<f64>>(8)?,
+            ) {
+                (Some(l), Some(t), Some(r), Some(b)) if r > l && b > t => {
+                    Some((l as f32, t as f32, r as f32, b as f32))
+                }
+                _ => {
+                    let b_val = parse_opt_json(row.get::<_, Option<String>>(3)?.as_deref());
+                    match (
+                        json_f32(&b_val, "left"),
+                        json_f32(&b_val, "top"),
+                        json_f32(&b_val, "right"),
+                        json_f32(&b_val, "bottom"),
+                    ) {
+                        (Some(l), Some(t), Some(r), Some(b)) if r > l && b > t => Some((l, t, r, b)),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(bounds) = bounds_opt else {
+                continue;
+            };
+            let rot_deg = row.get::<_, Option<f64>>(4)?.unwrap_or(0.0) as f32;
+            page.images.push(ImageOverlayData {
+                uri,
+                bounds,
+                rotation_deg: rot_deg,
             });
         }
     }

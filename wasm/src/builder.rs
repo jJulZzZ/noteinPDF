@@ -1,11 +1,46 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 
 use anyhow::{bail, Context, Result};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
-use crate::models::{NoteinDocument, STANDARD_PX_TO_PT};
-use crate::stream_writer::render_compressed_page_stream;
+use crate::images::{prepare_pdf_image, resolve_image_asset, PreparedPdfImage};
+use crate::models::{NotePage, NoteinDocument, STANDARD_PX_TO_PT};
+use crate::stream_writer::{render_compressed_page_stream, PageImageRefs};
+
+fn prepare_page_images(
+    page: &NotePage,
+    image_assets: &HashMap<String, Vec<u8>>,
+) -> (PageImageRefs, Vec<(String, PreparedPdfImage)>) {
+    let mut refs = PageImageRefs::default();
+    let mut xobjs = Vec::new();
+    if image_assets.is_empty() {
+        return (refs, xobjs);
+    }
+
+    if let Some(ref bg_uri) = page.bg_image_uri {
+        if let Some(raw) = resolve_image_asset(image_assets, bg_uri) {
+            if let Some(prep) = prepare_pdf_image(raw) {
+                let name = "NoteinImBg".to_string();
+                refs.bg_image = Some((name.clone(), prep.exif_orientation));
+                xobjs.push((name, prep));
+            }
+        }
+    }
+
+    for (idx, img) in page.images.iter().enumerate() {
+        if let Some(raw) = resolve_image_asset(image_assets, &img.uri) {
+            if let Some(prep) = prepare_pdf_image(raw) {
+                let name = format!("NoteinIm{}", idx);
+                refs.overlays
+                    .push((name.clone(), img.bounds, img.rotation_deg, prep.exif_orientation));
+                xobjs.push((name, prep));
+            }
+        }
+    }
+
+    (refs, xobjs)
+}
 
 pub struct PdfBuilder {
     pub raw_only: bool,
@@ -56,27 +91,74 @@ impl PdfBuilder {
     fn build_pure_notes(&self, doc: &NoteinDocument) -> Result<Vec<u8>> {
         let render_bg = self.render_background;
 
-        let rendered_pages: Vec<(f32, f32, i32, Vec<u8>)> = doc
+        struct PureRenderedPage {
+            pw: f32,
+            ph: f32,
+            rot: i32,
+            compressed: Vec<u8>,
+            xobjs: Vec<(String, PreparedPdfImage)>,
+        }
+
+        let rendered_pages: Vec<PureRenderedPage> = doc
             .pages
             .iter()
             .map(|page| {
                 let pw = (page.width + page.padding.0 + page.padding.2) * STANDARD_PX_TO_PT;
                 let ph = (page.height + page.padding.1 + page.padding.3) * STANDARD_PX_TO_PT;
                 let rot = (page.rotation_quarter_turns * 90).rem_euclid(360);
-                let compressed =
-                    render_compressed_page_stream(page, 0.0, 0.0, pw, ph, false, render_bg)
-                        .unwrap_or_else(zlib_empty_stream);
-                (pw, ph, rot, compressed)
+                let (img_refs, xobjs) = prepare_page_images(page, &doc.image_assets);
+                let compressed = render_compressed_page_stream(
+                    page, 0.0, 0.0, pw, ph, false, render_bg, &img_refs,
+                )
+                .unwrap_or_else(zlib_empty_stream);
+                PureRenderedPage {
+                    pw,
+                    ph,
+                    rot,
+                    compressed,
+                    xobjs,
+                }
             })
             .collect();
 
-        let n_pages = rendered_pages.len();
-        let total_objs = 4 + 2 * n_pages;
+        // Pré-assignation des IDs d'objets (1=Catalog, 2=Pages, 3=ExtGState, 4=Info)
+        let mut next_id = 5usize;
+        let mut page_plans: Vec<(Vec<(String, Option<usize>, usize)>, usize, usize)> =
+            Vec::with_capacity(rendered_pages.len());
+        for rp in &rendered_pages {
+            let mut img_ids = Vec::with_capacity(rp.xobjs.len());
+            for (name, img) in &rp.xobjs {
+                let smask_id = if img.smask_flate.is_some() {
+                    let id = next_id;
+                    next_id += 1;
+                    Some(id)
+                } else {
+                    None
+                };
+                let img_id = next_id;
+                next_id += 1;
+                img_ids.push((name.clone(), smask_id, img_id));
+            }
+            let content_id = next_id;
+            next_id += 1;
+            let page_id = next_id;
+            next_id += 1;
+            page_plans.push((img_ids, content_id, page_id));
+        }
+
+        let total_objs = next_id - 1;
         let mut offsets: Vec<usize> = Vec::with_capacity(total_objs + 1);
         offsets.push(0);
 
-        let total_stream_bytes: usize = rendered_pages.iter().map(|p| p.3.len() + 256).sum();
-        let mut out: Vec<u8> = Vec::with_capacity(1024 + total_stream_bytes);
+        let est_bytes: usize = rendered_pages
+            .iter()
+            .map(|p| {
+                p.compressed.len()
+                    + p.xobjs.iter().map(|(_, im)| im.data.len() + 128).sum::<usize>()
+                    + 256
+            })
+            .sum();
+        let mut out: Vec<u8> = Vec::with_capacity(1024 + est_bytes);
         out.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
 
         // 1: Catalog
@@ -86,21 +168,20 @@ impl PdfBuilder {
         // 2: Pages
         offsets.push(out.len());
         write!(out, "2 0 obj\n<< /Type /Pages /Kids [")?;
-        for idx in 0..n_pages {
-            let page_obj_id = 6 + 2 * idx;
-            write!(out, "{} 0 R ", page_obj_id)?;
+        for &(_, _, page_id) in &page_plans {
+            write!(out, "{} 0 R ", page_id)?;
         }
-        writeln!(out, "] /Count {} >>\nendobj", n_pages)?;
+        writeln!(out, "] /Count {} >>\nendobj", page_plans.len())?;
 
-        // 3: Shared Resources
+        // 3: Shared ExtGState dictionary
         offsets.push(out.len());
         out.extend_from_slice(
-            b"3 0 obj\n<< /ExtGState << \
+            b"3 0 obj\n<< \
               /GSN << /Type /ExtGState /BM /Normal /ca 1 /CA 1 >> \
               /GSH << /Type /ExtGState /BM /Multiply /ca 0.85 /CA 0.85 >> \
               /GSM << /Type /ExtGState /BM /Multiply /ca 0.45 /CA 0.45 >> \
               /GSG << /Type /ExtGState /BM /Normal /ca 0.65 /CA 0.65 >> \
-              >> >>\nendobj\n",
+              >>\nendobj\n",
         );
 
         // 4: Document Info
@@ -112,34 +193,69 @@ impl PdfBuilder {
             escaped_title
         )?;
 
-        for (idx, (pw, ph, rot, comp)) in rendered_pages.into_iter().enumerate() {
-            let content_id = 5 + 2 * idx;
-            let page_id = 6 + 2 * idx;
+        for (rp, (img_ids, content_id, page_id)) in
+            rendered_pages.into_iter().zip(page_plans.into_iter())
+        {
+            for ((_name, img), (_n2, smask_id_opt, img_id)) in
+                rp.xobjs.into_iter().zip(img_ids.iter())
+            {
+                if let (Some(smask_id), Some(smask_data)) = (smask_id_opt, img.smask_flate) {
+                    offsets.push(out.len());
+                    writeln!(
+                        out,
+                        "{} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream",
+                        smask_id, img.width, img.height, smask_data.len()
+                    )?;
+                    out.extend_from_slice(&smask_data);
+                    out.extend_from_slice(b"\nendstream\nendobj\n");
+                }
+
+                offsets.push(out.len());
+                write!(
+                    out,
+                    "{} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{} /BitsPerComponent 8 /Filter /{}",
+                    img_id, img.width, img.height, img.color_space, img.filter
+                )?;
+                if img.invert_cmyk {
+                    write!(out, " /Decode [1 0 1 0 1 0 1 0]")?;
+                }
+                if let Some(smask_id) = smask_id_opt {
+                    write!(out, " /SMask {} 0 R", smask_id)?;
+                }
+                writeln!(out, " /Length {} >>\nstream", img.data.len())?;
+                out.extend_from_slice(&img.data);
+                out.extend_from_slice(b"\nendstream\nendobj\n");
+            }
 
             offsets.push(out.len());
             writeln!(
                 out,
                 "{} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream",
                 content_id,
-                comp.len()
+                rp.compressed.len()
             )?;
-            out.extend_from_slice(&comp);
+            out.extend_from_slice(&rp.compressed);
             out.extend_from_slice(b"\nendstream\nendobj\n");
 
             offsets.push(out.len());
-            if rot != 0 {
-                writeln!(
-                    out,
-                    "{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Rotate {} /Resources 3 0 R /Contents {} 0 R >>\nendobj",
-                    page_id, pw, ph, rot, content_id
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources 3 0 R /Contents {} 0 R >>\nendobj",
-                    page_id, pw, ph, content_id
-                )?;
+            write!(
+                out,
+                "{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}]",
+                page_id, rp.pw, rp.ph
+            )?;
+            if rp.rot != 0 {
+                write!(out, " /Rotate {}", rp.rot)?;
             }
+            if img_ids.is_empty() {
+                write!(out, " /Resources << /ExtGState 3 0 R >>")?;
+            } else {
+                write!(out, " /Resources << /ExtGState 3 0 R /XObject << ")?;
+                for (name, _, img_id) in &img_ids {
+                    write!(out, "/{} {} 0 R ", name, img_id)?;
+                }
+                write!(out, ">> >>")?;
+            }
+            writeln!(out, " /Contents {} 0 R >>\nendobj", content_id)?;
         }
 
         let xref_offset = out.len();
@@ -218,17 +334,22 @@ impl PdfBuilder {
             .unwrap_or(STANDARD_PX_TO_PT);
 
         let render_bg = self.render_background;
-        let rendered_overlays: Vec<(Option<Vec<u8>>, (f32, f32, f32, f32))> = doc
+        let rendered_overlays: Vec<(
+            Option<Vec<u8>>,
+            (f32, f32, f32, f32),
+            Vec<(String, PreparedPdfImage)>,
+        )> = doc
             .pages
             .iter()
             .map(|page| {
+                let (img_refs, xobjs) = prepare_page_images(page, &doc.image_assets);
                 if let Some(pnum) = page.pdf_page_num {
                     if pnum < src_count {
                         let (x0, y0, pw, ph) = src_boxes[pnum];
                         let stream = render_compressed_page_stream(
-                            page, x0, y0, pw, ph, true, render_bg,
+                            page, x0, y0, pw, ph, true, render_bg, &img_refs,
                         );
-                        return (stream, (x0, y0, pw, ph));
+                        return (stream, (x0, y0, pw, ph), xobjs);
                     }
                 }
                 let scale = if page.paper_spec_name == "PDF" {
@@ -238,9 +359,10 @@ impl PdfBuilder {
                 };
                 let pw = page.width * scale;
                 let ph = page.height * scale;
-                let stream =
-                    render_compressed_page_stream(page, 0.0, 0.0, pw, ph, false, render_bg);
-                (stream, (0.0, 0.0, pw, ph))
+                let stream = render_compressed_page_stream(
+                    page, 0.0, 0.0, pw, ph, false, render_bg, &img_refs,
+                );
+                (stream, (0.0, 0.0, pw, ph), xobjs)
             })
             .collect();
 
@@ -259,9 +381,11 @@ impl PdfBuilder {
         let mut new_kids: Vec<Object> = Vec::with_capacity(doc.pages.len());
         let mut used_src_pages = std::collections::HashSet::new();
 
-        for (page, (overlay_opt, (_x0, _y0, pw, ph))) in
+        for (page, (overlay_opt, (_x0, _y0, pw, ph), xobjs)) in
             doc.pages.iter().zip(rendered_overlays.into_iter())
         {
+            let xobj_ids = add_prepared_images_to_lopdf(&mut pdf, xobjs);
+
             if let Some(pnum) = page.pdf_page_num {
                 if pnum < src_count {
                     let mut target_page_id = src_page_ids[pnum];
@@ -294,6 +418,7 @@ impl PdfBuilder {
                             q_save_id,
                             q_restore_id,
                             &ext_gs_dict,
+                            &xobj_ids,
                         )?;
                     }
 
@@ -307,6 +432,16 @@ impl PdfBuilder {
                 dictionary! { "Filter" => "FlateDecode" },
                 comp_bytes,
             ));
+            let mut resources = dictionary! {
+                "ExtGState" => Object::Reference(ext_gs_id),
+            };
+            if !xobj_ids.is_empty() {
+                let mut xdict = Dictionary::new();
+                for (name, oid) in xobj_ids {
+                    xdict.set(name, Object::Reference(oid));
+                }
+                resources.set("XObject", Object::Dictionary(xdict));
+            }
             let mut new_page_dict = dictionary! {
                 "Type" => "Page",
                 "Parent" => Object::Reference(root_pages_id),
@@ -316,9 +451,7 @@ impl PdfBuilder {
                     Object::Real(pw),
                     Object::Real(ph),
                 ],
-                "Resources" => dictionary! {
-                    "ExtGState" => Object::Reference(ext_gs_id),
-                },
+                "Resources" => Object::Dictionary(resources),
                 "Contents" => Object::Reference(stream_id),
             };
             if page.rotation_quarter_turns != 0 {
@@ -375,6 +508,60 @@ fn build_ext_gstate_dict() -> Dictionary {
     }
 }
 
+fn add_prepared_images_to_lopdf(
+    pdf: &mut Document,
+    xobjs: Vec<(String, PreparedPdfImage)>,
+) -> Vec<(String, ObjectId)> {
+    let mut out = Vec::with_capacity(xobjs.len());
+    for (name, img) in xobjs {
+        let smask_id = img.smask_flate.map(|sdata| {
+            pdf.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => img.width as i64,
+                    "Height" => img.height as i64,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                    "Filter" => "FlateDecode",
+                },
+                sdata,
+            ))
+        });
+
+        let mut dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => img.width as i64,
+            "Height" => img.height as i64,
+            "ColorSpace" => img.color_space,
+            "BitsPerComponent" => 8,
+            "Filter" => img.filter,
+        };
+        if img.invert_cmyk {
+            dict.set(
+                "Decode",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(0),
+                ],
+            );
+        }
+        if let Some(sid) = smask_id {
+            dict.set("SMask", Object::Reference(sid));
+        }
+        let img_id = pdf.add_object(Stream::new(dict, img.data));
+        out.push((name, img_id));
+    }
+    out
+}
+
 fn attach_overlay_to_existing_page(
     pdf: &mut Document,
     page_id: ObjectId,
@@ -382,6 +569,7 @@ fn attach_overlay_to_existing_page(
     q_save_id: ObjectId,
     q_restore_id: ObjectId,
     ext_gs_entries: &Dictionary,
+    xobj_ids: &[(String, ObjectId)],
 ) -> Result<()> {
     let overlay_id = pdf.add_object(Stream::new(
         dictionary! { "Filter" => "FlateDecode" },
@@ -414,6 +602,24 @@ fn attach_overlay_to_existing_page(
         gs_dict.set(k.clone(), v.clone());
     }
     resources_dict.set("ExtGState", Object::Dictionary(gs_dict));
+
+    if !xobj_ids.is_empty() {
+        let mut xdict = resources_dict
+            .get(b"XObject")
+            .ok()
+            .and_then(|xobj| match xobj {
+                Object::Reference(rid) => {
+                    pdf.get_object(*rid).and_then(Object::as_dict).ok().cloned()
+                }
+                Object::Dictionary(dict) => Some(dict.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(Dictionary::new);
+        for (name, oid) in xobj_ids {
+            xdict.set(name.as_str(), Object::Reference(*oid));
+        }
+        resources_dict.set("XObject", Object::Dictionary(xdict));
+    }
 
     let existing_contents = pdf
         .get_object(page_id)

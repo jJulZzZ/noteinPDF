@@ -1,5 +1,6 @@
 const DB_NAME = "notein_pwa_v1";
 const DB_VERSION = 2;
+const PDF_RENDER_VERSION = 2;
 const META_STORE = "meta_store";
 const PDF_STORE = "pdf_store";
 const STUDY_STORE = "study_store";
@@ -59,7 +60,10 @@ export async function getCachedPdf(driveId) {
     return await new Promise((resolve) => {
       const tx = db.transaction(PDF_STORE, "readonly");
       const req = tx.objectStore(PDF_STORE).get(driveId);
-      req.onsuccess = () => resolve(req.result || null);
+      req.onsuccess = () => {
+        const res = req.result || null;
+        resolve(res && res.render_version === PDF_RENDER_VERSION ? res : null);
+      };
       req.onerror = () => resolve(null);
     });
   } catch {
@@ -71,7 +75,7 @@ export async function saveCachedPdf(entry) {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(PDF_STORE, "readwrite");
-    tx.objectStore(PDF_STORE).put(entry);
+    tx.objectStore(PDF_STORE).put({ ...entry, render_version: PDF_RENDER_VERSION });
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -86,6 +90,7 @@ export async function getCachedPdfMap() {
       const req = tx.objectStore(PDF_STORE).getAll();
       req.onsuccess = () => {
         for (const item of req.result || []) {
+          if (item.render_version !== PDF_RENDER_VERSION) continue;
           map.set(item.drive_id, {
             drive_id: item.drive_id,
             modified_time: item.modified_time,

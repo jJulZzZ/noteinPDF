@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const NOTEIN_STANDARD_DPI: f32 = 150.0;
@@ -147,6 +148,13 @@ pub struct PaperStyleParams {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImageOverlayData {
+    pub uri: String,
+    pub bounds: (f32, f32, f32, f32), // (left, top, right, bottom)
+    pub rotation_deg: f32,
+}
+
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct NotePage {
     pub page_id: String,
@@ -156,12 +164,14 @@ pub struct NotePage {
     pub padding: (f32, f32, f32, f32), // (left, top, right, bottom)
     pub paper_spec_name: String,
     pub pdf_page_num: Option<usize>,
+    pub bg_image_uri: Option<String>,
     pub bg_rgba: Rgba,
     pub paper_style: PaperStyleParams,
     pub strokes: Vec<StrokeData>,
     pub shapes: Vec<ShapeData>,
     pub quotes: Vec<QuoteData>,
     pub textboxes: Vec<TextBoxData>,
+    pub images: Vec<ImageOverlayData>,
 }
 
 #[derive(Debug)]
@@ -171,6 +181,7 @@ pub struct NoteinDocument {
     pub note_id: String,
     pub title: String,
     pub embedded_pdf_bytes: Option<Vec<u8>>,
+    pub image_assets: HashMap<String, Vec<u8>>,
     pub pages: Vec<NotePage>,
     pub warnings: Vec<String>,
 }
@@ -194,7 +205,9 @@ impl NoteinDocument {
             if l.abs() > 1e-3 || t.abs() > 1e-3 || r.abs() > 1e-3 || b.abs() > 1e-3 {
                 return true;
             }
-            if !page.strokes.is_empty()
+            if page.bg_image_uri.is_some()
+                || !page.images.is_empty()
+                || !page.strokes.is_empty()
                 || !page.shapes.is_empty()
                 || !page.quotes.is_empty()
                 || !page.textboxes.is_empty()

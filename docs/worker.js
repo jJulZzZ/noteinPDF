@@ -152,6 +152,7 @@ function readSqliteSkeleton(db) {
 
     const themeType = typeof theme.type === "string" ? theme.type : "";
     let pdfPageNum = null;
+    let bgImageUri = null;
     let bgRgba = [1.0, 1.0, 1.0, 1.0];
     let paperStyle = {
       style_type: "",
@@ -168,6 +169,12 @@ function readSqliteSkeleton(db) {
         pdfPageNum = theme.pageNum | 0;
       }
     } else {
+      if (themeType.endsWith("LocalUriPaperTheme")) {
+        const uri = typeof theme.uri === "string" && theme.uri ? theme.uri : theme.tnUri;
+        if (typeof uri === "string" && uri) {
+          bgImageUri = uri;
+        }
+      }
       const colorVal =
         theme.baseTheme && typeof theme.baseTheme.color === "number"
           ? theme.baseTheme.color
@@ -200,12 +207,14 @@ function readSqliteSkeleton(db) {
       padding,
       paper_spec_name: typeof spec.name === "string" ? spec.name : "",
       pdf_page_num: pdfPageNum,
+      bg_image_uri: bgImageUri,
       bg_rgba: bgRgba,
       paper_style: paperStyle,
       json_strokes: [],
       shapes: [],
       quotes: [],
       textboxes: [],
+      images: [],
     });
   }
   pStmt.free();
@@ -327,10 +336,25 @@ function inspectDbfilePagesFromSqlite(db) {
     stmt.free();
   }
 
+  if (tables.has("ImageEntity")) {
+    const stmt = db.prepare(
+      "SELECT page_id, COUNT(*), MAX(last_modification_time) FROM ImageEntity GROUP BY page_id"
+    );
+    while (stmt.step()) {
+      const r = stmt.get();
+      const idx = pageIdxById.get(String(r[0]));
+      if (idx === undefined) continue;
+      stats[idx].image_count = Number(r[1] || 0);
+      stats[idx].image_max_ts = Number(r[2] || 0);
+    }
+    stmt.free();
+  }
+
   return stats.map((st, idx) => {
     const p = orderedPages[idx];
     const hash = [
       p.pdf_page_num ?? "none",
+      p.bg_image_uri || "",
       p.rotation_quarter_turns,
       p.padding.map((v) => Math.round(v * 10)).join(","),
       st.stroke_count,
@@ -341,6 +365,8 @@ function inspectDbfilePagesFromSqlite(db) {
       st.quote_count,
       st.quote_max_ts,
       st.textbox_count,
+      st.image_count || 0,
+      st.image_max_ts || 0,
       p.paper_style.style_type || "",
     ].join(":");
     return {
@@ -526,6 +552,54 @@ function extractPagesAndBlobsFromSqlite(db, onlyPageIndices = null) {
     tbStmt.free();
   }
 
+  if (tables.has("ImageEntity")) {
+    const imgStmt = db.prepare(
+      "SELECT page_id, uri, layer_id, bounds, rotation, left, top, right, bottom " +
+        "FROM ImageEntity ORDER BY creation_time ASC"
+    );
+    while (imgStmt.step()) {
+      const r = imgStmt.get();
+      const pageIdx = pageIdxById.get(String(r[0]));
+      if (!pageAllowed(pageIdx)) continue;
+      const layerId = r[2] ? String(r[2]) : "";
+      if (!isLayerVisible(layerId)) continue;
+      const uri = typeof r[1] === "string" ? r[1] : "";
+      if (!uri) continue;
+
+      let bounds = null;
+      if (
+        typeof r[5] === "number" &&
+        typeof r[6] === "number" &&
+        typeof r[7] === "number" &&
+        typeof r[8] === "number" &&
+        r[7] > r[5] &&
+        r[8] > r[6]
+      ) {
+        bounds = [r[5], r[6], r[7], r[8]];
+      } else if (typeof r[3] === "string") {
+        const b = parseJsonSafe(r[3]);
+        if (
+          typeof b.left === "number" &&
+          typeof b.top === "number" &&
+          typeof b.right === "number" &&
+          typeof b.bottom === "number" &&
+          b.right > b.left &&
+          b.bottom > b.top
+        ) {
+          bounds = [b.left, b.top, b.right, b.bottom];
+        }
+      }
+      if (!bounds) continue;
+
+      orderedPages[pageIdx].images.push({
+        uri,
+        bounds,
+        rotation_deg: numOr(r[4], 0.0),
+      });
+    }
+    imgStmt.free();
+  }
+
   const packedBlobs = packStrokeBlobs(blobRecords);
   return { pages: orderedPages, packedBlobs };
 }
@@ -559,6 +633,7 @@ self.onmessage = async (event) => {
       }
       const embeddedPdf = unpacked.take_embedded_pdf_bytes();
       const sqliteBytes = unpacked.take_sqlite_bytes();
+      const imageAssets = unpacked.take_image_assets_bytes();
       unpacked.free();
 
       if (!sqliteBytes && embeddedPdf) {
@@ -591,7 +666,8 @@ self.onmessage = async (event) => {
         embeddedPdf ?? undefined,
         title,
         false,
-        true
+        true,
+        imageAssets ?? undefined
       );
       const durationMs = Math.round(performance.now() - t0);
       self.postMessage(
@@ -658,6 +734,7 @@ self.onmessage = async (event) => {
       }
       const embeddedPdf = unpacked.take_embedded_pdf_bytes();
       const sqliteBytes = unpacked.take_sqlite_bytes();
+      const imageAssets = unpacked.take_image_assets_bytes();
       unpacked.free();
 
       const requested = Array.isArray(msg.pageIndices)
@@ -697,7 +774,8 @@ self.onmessage = async (event) => {
         embeddedPdf ?? undefined,
         title,
         u32Indices,
-        true
+        true,
+        imageAssets ?? undefined
       );
       const durationMs = Math.round(performance.now() - t0);
       self.postMessage(

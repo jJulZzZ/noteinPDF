@@ -1,9 +1,11 @@
 pub mod builder;
 pub mod geometry;
+pub mod images;
 pub mod models;
 pub mod protobuf;
 pub mod stream_writer;
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 use serde::{Deserialize, Serialize};
@@ -13,8 +15,8 @@ use zip::ZipArchive;
 
 use crate::builder::PdfBuilder;
 use crate::models::{
-    NotePage, NoteinDocument, PaperStyleParams, QuoteData, ShapeData, TextBoxData,
-    PDF_EOF_MARKER, PDF_MAGIC, ZIP_MAGIC,
+    ImageOverlayData, NotePage, NoteinDocument, PaperStyleParams, QuoteData, ShapeData,
+    TextBoxData, PDF_EOF_MARKER, PDF_MAGIC, ZIP_MAGIC,
 };
 use crate::protobuf::{decode_ink_stroke_blob, decode_record_json_stroke};
 
@@ -151,6 +153,7 @@ pub struct UnpackedDbfile {
     note_id: String,
     sqlite_bytes: Option<Vec<u8>>,
     embedded_pdf_bytes: Option<Vec<u8>>,
+    image_assets_bytes: Option<Vec<u8>>,
     warnings: Vec<String>,
 }
 
@@ -177,6 +180,11 @@ impl UnpackedDbfile {
     }
 
     #[wasm_bindgen(getter)]
+    pub fn has_images(&self) -> bool {
+        self.image_assets_bytes.is_some()
+    }
+
+    #[wasm_bindgen(getter)]
     pub fn warnings_json(&self) -> String {
         serde_json::to_string(&self.warnings).unwrap_or_else(|_| "[]".to_string())
     }
@@ -187,6 +195,10 @@ impl UnpackedDbfile {
 
     pub fn take_embedded_pdf_bytes(&mut self) -> Option<Vec<u8>> {
         self.embedded_pdf_bytes.take()
+    }
+
+    pub fn take_image_assets_bytes(&mut self) -> Option<Vec<u8>> {
+        self.image_assets_bytes.take()
     }
 }
 
@@ -261,6 +273,7 @@ pub fn unpack_dbfile_archive(
     let mut pdf_entry: Option<String> = None;
     let mut fallback_pdf_entry: Option<String> = None;
     let mut meta_entry: Option<String> = None;
+    let mut image_entries: Vec<String> = Vec::new();
 
     for i in 0..zf.len() {
         let name = zf
@@ -269,15 +282,25 @@ pub fn unpack_dbfile_archive(
             .name()
             .to_string();
         let base = name.rsplit('/').next().unwrap_or(&name);
+        let lower = base.to_ascii_lowercase();
         if base.starts_with("note_database_") && base.ends_with("_db") {
             db_entry = Some(name);
         } else if base == "note_meta.json" {
             meta_entry = Some(name);
-        } else if base.to_ascii_lowercase().ends_with(".pdf") {
+        } else if lower.ends_with(".pdf") {
             if base.starts_with("note_pdf_") {
                 pdf_entry = Some(name);
             } else if fallback_pdf_entry.is_none() {
                 fallback_pdf_entry = Some(name);
+            }
+        } else if base.starts_with("note_local_uri_theme_")
+            || base.starts_with("note_image_")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".png")
+        {
+            if !base.starts_with("folder_tn_") && !base.starts_with("note_tn_") {
+                image_entries.push(name);
             }
         }
     }
@@ -362,11 +385,34 @@ pub fn unpack_dbfile_archive(
         None
     };
 
+    // Empaquète les images ZIP (LocalUriPaperTheme / ImageEntity) en un seul buffer plat LE :
+    // [name_len: u32 LE][name_utf8][data_len: u32 LE][raw_bytes]
+    let image_assets_bytes = if image_entries.is_empty() {
+        None
+    } else {
+        let mut packed = Vec::new();
+        for img_name in &image_entries {
+            if let Ok(mut entry) = zf.by_name(img_name) {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    let base = img_name.rsplit('/').next().unwrap_or(img_name);
+                    let nb = base.as_bytes();
+                    packed.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+                    packed.extend_from_slice(nb);
+                    packed.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+                    packed.extend_from_slice(&buf);
+                }
+            }
+        }
+        (!packed.is_empty()).then_some(packed)
+    };
+
     Ok(UnpackedDbfile {
         title,
         note_id,
         sqlite_bytes,
         embedded_pdf_bytes,
+        image_assets_bytes,
         warnings,
     })
 }
@@ -429,6 +475,14 @@ pub struct TextBoxInput {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ImageOverlayInput {
+    pub uri: String,
+    pub bounds: (f32, f32, f32, f32),
+    #[serde(default)]
+    pub rotation_deg: f32,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct WasmPageInput {
     pub page_id: String,
     pub width: f32,
@@ -440,6 +494,8 @@ pub struct WasmPageInput {
     #[serde(default)]
     pub paper_spec_name: String,
     pub pdf_page_num: Option<usize>,
+    #[serde(default)]
+    pub bg_image_uri: Option<String>,
     pub bg_rgba: (f32, f32, f32, f32),
     #[serde(default)]
     pub paper_style: PaperStyleInput,
@@ -451,6 +507,34 @@ pub struct WasmPageInput {
     pub quotes: Vec<QuoteInput>,
     #[serde(default)]
     pub textboxes: Vec<TextBoxInput>,
+    #[serde(default)]
+    pub images: Vec<ImageOverlayInput>,
+}
+
+fn unpack_image_assets(raw: Option<&[u8]>) -> HashMap<String, Vec<u8>> {
+    let mut map = HashMap::new();
+    let Some(buf) = raw else {
+        return map;
+    };
+    let mut pos = 0usize;
+    let total = buf.len();
+    while pos + 8 <= total {
+        let name_len = read_u32_le(buf, pos) as usize;
+        pos += 4;
+        if pos + name_len + 4 > total {
+            break;
+        }
+        let name = String::from_utf8_lossy(&buf[pos..pos + name_len]).to_string();
+        pos += name_len;
+        let data_len = read_u32_le(buf, pos) as usize;
+        pos += 4;
+        if pos + data_len > total {
+            break;
+        }
+        map.insert(name, buf[pos..pos + data_len].to_vec());
+        pos += data_len;
+    }
+    map
 }
 
 fn build_notein_pages_from_inputs(
@@ -504,6 +588,7 @@ fn build_notein_pages_from_inputs(
                 padding: pi.padding,
                 paper_spec_name: pi.paper_spec_name,
                 pdf_page_num: pi.pdf_page_num,
+                bg_image_uri: pi.bg_image_uri,
                 bg_rgba: pi.bg_rgba,
                 paper_style: PaperStyleParams {
                     style_type: pi.paper_style.style_type,
@@ -545,6 +630,15 @@ fn build_notein_pages_from_inputs(
                         text_rgba: t.text_rgba,
                         bg_rgba: t.bg_rgba,
                         bounds: t.bounds,
+                    })
+                    .collect(),
+                images: pi
+                    .images
+                    .into_iter()
+                    .map(|im| ImageOverlayData {
+                        uri: im.uri,
+                        bounds: im.bounds,
+                        rotation_deg: im.rotation_deg,
                     })
                     .collect(),
             }
@@ -591,6 +685,7 @@ pub fn build_pdf_from_sql_data_impl(
     title: &str,
     raw_only: bool,
     render_background: bool,
+    image_assets_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let page_inputs: Vec<WasmPageInput> = serde_json::from_str(pages_json)
         .map_err(|e| format!("JSON pages invalide : {}", e))?;
@@ -599,6 +694,7 @@ pub fn build_pdf_from_sql_data_impl(
     let doc = NoteinDocument {
         title: title.to_string(),
         embedded_pdf_bytes: embedded_pdf,
+        image_assets: unpack_image_assets(image_assets_raw),
         pages,
     };
 
@@ -617,6 +713,7 @@ pub fn build_pdf_page_subset_impl(
     title: &str,
     page_indices: &[u32],
     render_background: bool,
+    image_assets_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let page_inputs: Vec<WasmPageInput> = serde_json::from_str(pages_json)
         .map_err(|e| format!("JSON pages invalide : {}", e))?;
@@ -625,6 +722,7 @@ pub fn build_pdf_page_subset_impl(
     let doc = NoteinDocument {
         title: title.to_string(),
         embedded_pdf_bytes: embedded_pdf,
+        image_assets: unpack_image_assets(image_assets_raw),
         pages,
     };
 
@@ -644,6 +742,7 @@ pub fn build_pdf_from_sql_data(
     title: &str,
     raw_only: bool,
     render_background: bool,
+    image_assets: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, JsValue> {
     build_pdf_from_sql_data_impl(
         pages_json,
@@ -652,6 +751,7 @@ pub fn build_pdf_from_sql_data(
         title,
         raw_only,
         render_background,
+        image_assets.as_deref(),
     )
     .map_err(js_err)
 }
@@ -664,6 +764,7 @@ pub fn build_pdf_page_subset_from_sql_data(
     title: &str,
     page_indices: &[u32],
     render_background: bool,
+    image_assets: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, JsValue> {
     build_pdf_page_subset_impl(
         pages_json,
@@ -672,6 +773,7 @@ pub fn build_pdf_page_subset_from_sql_data(
         title,
         page_indices,
         render_background,
+        image_assets.as_deref(),
     )
     .map_err(js_err)
 }
@@ -763,7 +865,7 @@ mod tests {
             "textboxes": []
         }]"#;
 
-        let pdf = build_pdf_from_sql_data_impl(pages_json, &packed, None, "Test Note", false, true)
+        let pdf = build_pdf_from_sql_data_impl(pages_json, &packed, None, "Test Note", false, true, None)
             .expect("PDF generation should succeed");
         assert!(pdf.starts_with(b"%PDF-1.4"));
         assert!(pdf.ends_with(b"%%EOF\n"));
@@ -778,7 +880,7 @@ mod tests {
             {"page_id":"p2","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]}
         ]"#;
 
-        let sub = build_pdf_page_subset_impl(pages_json, &[], None, "Subset", &[2, 0, 2], true)
+        let sub = build_pdf_page_subset_impl(pages_json, &[], None, "Subset", &[2, 0, 2], true, None)
             .expect("subset pure PDF");
         let parsed = lopdf::Document::load_mem(&sub).expect("valid PDF");
         assert_eq!(parsed.get_pages().len(), 2);
@@ -791,7 +893,7 @@ mod tests {
             {"page_id":"p1","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]},
             {"page_id":"p2","width":1240.0,"height":1754.0,"rotation_quarter_turns":0,"padding":[0,0,0,0],"paper_spec_name":"A4","pdf_page_num":null,"bg_rgba":[1,1,1,1],"paper_style":{},"json_strokes":[],"shapes":[],"quotes":[],"textboxes":[]}
         ]"#;
-        let base_pdf = build_pdf_from_sql_data_impl(pages_json_full, &[], None, "Base3", false, true)
+        let base_pdf = build_pdf_from_sql_data_impl(pages_json_full, &[], None, "Base3", false, true, None)
             .expect("base 3p");
 
         let pages_over_pdf = r#"[
@@ -806,9 +908,69 @@ mod tests {
             "Sub1",
             &[1],
             true,
+            None,
         )
         .expect("embedded subset");
         let parsed = lopdf::Document::load_mem(&sub).expect("valid subset PDF");
         assert_eq!(parsed.get_pages().len(), 1);
+    }
+
+    #[test]
+    fn test_local_uri_paper_theme_png_embedding() {
+        // Génère un vrai PNG 2x2 RGB en mémoire
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
+                .unwrap();
+        }
+        let mut packed_assets = Vec::new();
+        let name = b"note_local_uri_theme_6699.png";
+        packed_assets.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        packed_assets.extend_from_slice(name);
+        packed_assets.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes());
+        packed_assets.extend_from_slice(&png_bytes);
+
+        let pages_json = r#"[{
+            "page_id": "p0",
+            "width": 1315.0,
+            "height": 1754.0,
+            "rotation_quarter_turns": 0,
+            "padding": [0, 0, 0, 0],
+            "paper_spec_name": "Photo",
+            "pdf_page_num": null,
+            "bg_image_uri": "/data/user/0/com.orion.notein.global/files/documents/6699.png",
+            "bg_rgba": [1, 1, 1, 1],
+            "paper_style": {},
+            "json_strokes": [],
+            "shapes": [],
+            "quotes": [],
+            "textboxes": [],
+            "images": []
+        }]"#;
+
+        let pdf = build_pdf_from_sql_data_impl(
+            pages_json,
+            &[],
+            None,
+            "Photo Page",
+            false,
+            true,
+            Some(&packed_assets),
+        )
+        .expect("photo page PDF should build");
+        let parsed = lopdf::Document::load_mem(&pdf).expect("valid PDF with image");
+        assert_eq!(parsed.get_pages().len(), 1);
+        let has_img = parsed.objects.values().any(|o| {
+            o.as_stream()
+                .ok()
+                .and_then(|s| s.dict.get(b"Subtype").and_then(lopdf::Object::as_name).ok())
+                == Some(b"Image")
+        });
+        assert!(has_img, "PDF should contain an embedded Image XObject");
     }
 }
