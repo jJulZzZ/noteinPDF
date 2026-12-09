@@ -18,6 +18,7 @@ use crate::notein::parser::parse_dbfile;
 use crate::pdf::builder::{write_bytes_atomic, PdfBuilder};
 
 pub const INDEX_SCHEMA_VERSION: u32 = 2;
+pub const PDF_RENDER_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct ConversionResult {
@@ -70,6 +71,8 @@ struct PdfCacheEntry {
     title: String,
     #[serde(default)]
     converted_at: String,
+    #[serde(default)]
+    render_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -295,7 +298,10 @@ impl NoteinSyncService {
         let Some(entry) = entry_opt else {
             return (false, None);
         };
-        if entry.pdf_filename.is_empty() || entry.modified_time != modified_time {
+        if entry.pdf_filename.is_empty()
+            || entry.modified_time != modified_time
+            || entry.render_version != PDF_RENDER_VERSION
+        {
             return (false, None);
         }
         if !self.output_dir.join(&entry.pdf_filename).is_file() {
@@ -702,6 +708,7 @@ impl NoteinSyncService {
                     pdf_filename: filename.clone(),
                     title: title.clone(),
                     converted_at: Utc::now().to_rfc3339(),
+                    render_version: PDF_RENDER_VERSION,
                 },
             );
             if let Ok(bytes) = serde_json::to_vec_pretty(&*cache) {

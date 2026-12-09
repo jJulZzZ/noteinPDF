@@ -5,6 +5,13 @@ use flate2::Compression;
 
 use crate::notein::geometry::{build_ribbon_polygon, split_active_segments};
 use crate::notein::models::{NotePage, QuoteData, ShapeData, StrokeData, STANDARD_PX_TO_PT};
+use crate::pdf::images::exif_placement_ctm;
+
+#[derive(Debug, Default)]
+pub struct PageImageRefs {
+    pub bg_image: Option<(String, u16)>,
+    pub overlays: Vec<(String, (f32, f32, f32, f32), f32, u16)>,
+}
 
 /// Formate rapidement un flottant à 2 décimales dans un tampon ASCII sans std::fmt.
 #[inline]
@@ -138,9 +145,13 @@ pub fn render_compressed_page_stream(
     pdf_h: f32,
     is_pdf_backed: bool,
     render_background: bool,
+    image_refs: &PageImageRefs,
 ) -> Option<Vec<u8>> {
-    let need_bg = !is_pdf_backed && render_background;
+    let has_bg_img = image_refs.bg_image.is_some();
+    let has_overlay_imgs = !image_refs.overlays.is_empty();
+    let need_bg = !is_pdf_backed && (render_background || has_bg_img);
     if !need_bg
+        && !has_overlay_imgs
         && page.quotes.is_empty()
         && page.strokes.is_empty()
         && page.shapes.is_empty()
@@ -156,7 +167,21 @@ pub fn render_compressed_page_stream(
     buf.extend_from_slice(b"q\n1 J 1 j\n");
 
     if need_bg {
-        draw_paper_background(&mut buf, page, pdf_x0, pdf_y0, pdf_w, pdf_h, &mapper);
+        draw_paper_background(
+            &mut buf,
+            page,
+            pdf_x0,
+            pdf_y0,
+            pdf_w,
+            pdf_h,
+            &mapper,
+            render_background,
+            image_refs.bg_image.as_ref(),
+        );
+    }
+
+    if has_overlay_imgs {
+        draw_overlay_images(&mut buf, &image_refs.overlays, &mapper);
     }
 
     if !page.quotes.is_empty() {
@@ -204,6 +229,66 @@ pub fn render_compressed_page_stream(
     encoder.finish().ok()
 }
 
+fn push_cm_and_do(buf: &mut Vec<u8>, m: [f32; 6], name: &str) {
+    buf.extend_from_slice(b"q\n");
+    for (idx, val) in m.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b' ');
+        }
+        push_f2(buf, *val);
+    }
+    buf.extend_from_slice(b" cm\n/");
+    buf.extend_from_slice(name.as_bytes());
+    buf.extend_from_slice(b" Do\nQ\n");
+}
+
+fn draw_overlay_images(
+    buf: &mut Vec<u8>,
+    overlays: &[(String, (f32, f32, f32, f32), f32, u16)],
+    mapper: &CoordMapper,
+) {
+    buf.extend_from_slice(b"/GSN gs\n");
+    for (name, (l, t, r, b), rot_deg, exif_orient) in overlays {
+        let (x0, y_top) = mapper.map(*l, *t);
+        let (x1, y_bot) = mapper.map(*r, *b);
+        let rw = (x1 - x0).abs();
+        let rh = (y_top - y_bot).abs();
+        if rw < 0.5 || rh < 0.5 {
+            continue;
+        }
+        let bx = x0.min(x1);
+        let by = y_bot.min(y_top);
+
+        if rot_deg.abs() > 0.05 {
+            let cx = bx + rw * 0.5;
+            let cy = by + rh * 0.5;
+            let rad = -rot_deg.to_radians();
+            let c = rad.cos();
+            let s = rad.sin();
+            buf.extend_from_slice(b"q\n");
+            push_f2(buf, c);
+            buf.push(b' ');
+            push_f2(buf, s);
+            buf.push(b' ');
+            push_f2(buf, -s);
+            buf.push(b' ');
+            push_f2(buf, c);
+            buf.push(b' ');
+            push_f2(buf, cx - c * cx + s * cy);
+            buf.push(b' ');
+            push_f2(buf, cy - s * cx - c * cy);
+            buf.extend_from_slice(b" cm\n");
+            let m = exif_placement_ctm(bx, by, rw, rh, *exif_orient);
+            push_cm_and_do(buf, m, name);
+            buf.extend_from_slice(b"Q\n");
+        } else {
+            let m = exif_placement_ctm(bx, by, rw, rh, *exif_orient);
+            push_cm_and_do(buf, m, name);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_paper_background(
     buf: &mut Vec<u8>,
     page: &NotePage,
@@ -212,10 +297,12 @@ fn draw_paper_background(
     pdf_w: f32,
     pdf_h: f32,
     mapper: &CoordMapper,
+    render_background: bool,
+    bg_image: Option<&(String, u16)>,
 ) {
     let (r, g, b, a) = page.bg_rgba;
     buf.extend_from_slice(b"/GSN gs\n");
-    if a > 0.01 && (r < 0.999 || g < 0.999 || b < 0.999) {
+    if render_background && a > 0.01 && (r < 0.999 || g < 0.999 || b < 0.999) {
         push_rgb_fill(buf, r, g, b);
         push_f2(buf, pdf_x0);
         buf.push(b' ');
@@ -225,6 +312,19 @@ fn draw_paper_background(
         buf.push(b' ');
         push_f2(buf, pdf_h);
         buf.extend_from_slice(b" re f\n");
+    }
+
+    if let Some((img_name, exif_orient)) = bg_image {
+        let (ix0, iy_top) = mapper.map(0.0, 0.0);
+        let (ix1, iy_bot) = mapper.map(page.width, page.height);
+        let iw = (ix1 - ix0).abs().max(1.0);
+        let ih = (iy_top - iy_bot).abs().max(1.0);
+        let m = exif_placement_ctm(ix0.min(ix1), iy_bot.min(iy_top), iw, ih, *exif_orient);
+        push_cm_and_do(buf, m, img_name);
+    }
+
+    if !render_background {
+        return;
     }
 
     let ps = &page.paper_style;
