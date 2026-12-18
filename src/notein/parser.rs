@@ -484,10 +484,25 @@ fn parse_sqlite_bytes(db_bytes: &[u8], doc: &mut NoteinDocument) -> Result<()> {
 
     // Shapes
     if tables.contains("ShapeEntity") {
-        let mut stmt = conn.prepare(
-            "SELECT page_id, color, width, points, type, layer_id, style, opacity_of_fill_color \
-             FROM ShapeEntity ORDER BY creation_time ASC",
-        )?;
+        let mut has_line_style = false;
+        {
+            let mut info_stmt = conn.prepare("PRAGMA table_info(ShapeEntity)")?;
+            let mut info_rows = info_stmt.query([])?;
+            while let Some(ir) = info_rows.next()? {
+                let col_name: String = ir.get(1)?;
+                if col_name.eq_ignore_ascii_case("line_style") {
+                    has_line_style = true;
+                }
+            }
+        }
+        let sql = if has_line_style {
+            "SELECT page_id, color, width, points, type, layer_id, style, opacity_of_fill_color, line_style \
+             FROM ShapeEntity ORDER BY creation_time ASC"
+        } else {
+            "SELECT page_id, color, width, points, type, layer_id, style, opacity_of_fill_color, 0 \
+             FROM ShapeEntity ORDER BY creation_time ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let pid: String = row.get(0)?;
@@ -515,13 +530,15 @@ fn parse_sqlite_bytes(db_bytes: &[u8], doc: &mut NoteinDocument) -> Result<()> {
             let width: f32 = row.get::<_, f64>(2).unwrap_or(2.0) as f32;
             let shape_type: i32 = row.get(4).unwrap_or(0);
             let style: i32 = row.get(6).unwrap_or(0);
-            let fill_op: f32 = (row.get::<_, i64>(7).unwrap_or(0) as f32 / 255.0).clamp(0.0, 1.0);
+            let fill_op: f32 = (row.get::<_, i64>(7).unwrap_or(0) as f32 / 100.0).clamp(0.0, 1.0);
+            let line_style: i32 = row.get(8).unwrap_or(0);
             page.shapes.push(ShapeData {
                 shape_type,
                 rgba: argb32_to_rgba(color),
                 width: width.max(0.2),
                 points: pts,
                 style,
+                line_style,
                 fill_opacity: fill_op,
             });
         }

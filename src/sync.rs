@@ -18,7 +18,7 @@ use crate::notein::parser::parse_dbfile;
 use crate::pdf::builder::{write_bytes_atomic, PdfBuilder};
 
 pub const INDEX_SCHEMA_VERSION: u32 = 2;
-pub const PDF_RENDER_VERSION: u32 = 2;
+pub const PDF_RENDER_VERSION: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct ConversionResult {
