@@ -1,6 +1,6 @@
 const DB_NAME = "notein_pwa_v1";
 const DB_VERSION = 2;
-const PDF_RENDER_VERSION = 2;
+const PDF_RENDER_VERSION = 3;
 const META_STORE = "meta_store";
 const PDF_STORE = "pdf_store";
 const STUDY_STORE = "study_store";

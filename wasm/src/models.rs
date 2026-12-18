@@ -79,8 +79,10 @@ pub struct StrokeData {
     pub base_width: f32,
     pub points: Vec<StrokePoint>,
     pub is_highlighter: bool,
+    pub is_chisel_highlighter: bool,
     pub is_pressure_sensitive: bool,
     pub has_sql_bbox: bool,
+    pub line_style: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +92,7 @@ pub struct ShapeData {
     pub width: f32,
     pub points: Vec<(f32, f32)>,
     pub style: i32,
+    pub line_style: i32,
     pub fill_opacity: f32,
 }
 

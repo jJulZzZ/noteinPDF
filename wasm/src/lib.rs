@@ -455,6 +455,8 @@ pub struct ShapeInput {
     #[serde(default)]
     pub style: i32,
     #[serde(default)]
+    pub line_style: i32,
+    #[serde(default)]
     pub fill_opacity: f32,
 }
 
@@ -609,6 +611,7 @@ fn build_notein_pages_from_inputs(
                         width: s.width.max(0.2),
                         points: s.points,
                         style: s.style,
+                        line_style: s.line_style,
                         fill_opacity: s.fill_opacity.clamp(0.0, 1.0),
                     })
                     .collect(),
@@ -972,5 +975,83 @@ mod tests {
                 == Some(b"Image")
         });
         assert!(has_img, "PDF should contain an embedded Image XObject");
+    }
+
+    #[test]
+    fn test_shapes_and_dashed_strokes_pdf() {
+        let mut blob = Vec::new();
+        blob.push((4 << 3) | 5);
+        blob.extend_from_slice(&5.2f32.to_le_bytes());
+        blob.push((5 << 3) | 0);
+        let mut v = 0xFF00_0000_0000_0000u64;
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            blob.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        blob.push((10 << 3) | 2);
+        blob.push(16);
+        for val in [100.0f32, 1500.0, 300.0, 1600.0] {
+            blob.extend_from_slice(&val.to_le_bytes());
+        }
+        // Field 14: {"line_style": 1.0}
+        let mut prop = Vec::new();
+        prop.push((1 << 3) | 2);
+        prop.push(10);
+        prop.extend_from_slice(b"line_style");
+        prop.push((2 << 3) | 5);
+        prop.extend_from_slice(&1.0f32.to_le_bytes());
+        blob.push((14 << 3) | 2);
+        blob.push(prop.len() as u8);
+        blob.extend_from_slice(&prop);
+
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&0u32.to_le_bytes());
+        packed.push(1u8);
+        packed.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        packed.extend_from_slice(&blob);
+
+        let pages_json = r#"[{
+            "page_id": "p0",
+            "width": 1240.0,
+            "height": 1754.0,
+            "rotation_quarter_turns": 0,
+            "padding": [0, 0, 0, 0],
+            "paper_spec_name": "A4",
+            "pdf_page_num": null,
+            "bg_rgba": [1, 1, 1, 1],
+            "paper_style": {},
+            "json_strokes": [
+                {"raw_json": "{\"type\":9,\"color\":-7082245,\"width\":26.0,\"points\":[{\"x\":650,\"y\":1700,\"p\":0.2},{\"x\":700,\"y\":1600,\"p\":0.2}]}", "has_sql_bbox": true}
+            ],
+            "shapes": [
+                {"shape_type": 0, "rgba": [0.9,0.1,0.1,1.0], "width": 2.6, "points": [[320,300],[425,45],[420,300]], "style": 0, "line_style": 0, "fill_opacity": 0.0},
+                {"shape_type": 6, "rgba": [0.9,0.1,0.1,1.0], "width": 2.6, "points": [[100,600],[350,600],[350,850],[100,850]], "style": 0, "line_style": 0, "fill_opacity": 0.0},
+                {"shape_type": 11, "rgba": [0.2,0.8,0.7,1.0], "width": 2.6, "points": [[540,1130],[660,1130],[660,1250],[540,1250]], "style": 2, "line_style": 0, "fill_opacity": 1.0},
+                {"shape_type": 16, "rgba": [0.9,0.5,0.0,1.0], "width": 2.6, "points": [[1030,1110],[1180,1110],[1180,1320],[1030,1320]], "style": 0, "line_style": 2, "fill_opacity": 0.0},
+                {"shape_type": 21, "rgba": [0.9,0.1,0.1,1.0], "width": 2.6, "points": [[850,50],[1040,260]], "style": 0, "line_style": 0, "fill_opacity": 0.0},
+                {"shape_type": 24, "rgba": [0.9,0.1,0.1,1.0], "width": 2.6, "points": [[105,318],[105,622]], "style": 0, "line_style": 0, "fill_opacity": 0.0}
+            ],
+            "quotes": [],
+            "textboxes": [],
+            "images": []
+        }]"#;
+
+        let pdf = build_pdf_from_sql_data_impl(pages_json, &packed, None, "Geo Test", false, true, None)
+            .expect("geo PDF should build");
+        let parsed = lopdf::Document::load_mem(&pdf).expect("valid PDF");
+        let pages = parsed.get_pages();
+        assert_eq!(pages.len(), 1);
+        let content = parsed.get_page_content(*pages.values().next().unwrap());
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains(" c\n"), "Expected Bezier curves in stream");
+        assert!(text.contains(" d\n"), "Expected dash patterns in stream");
+        assert!(text.contains("/GSH1 gs\n"), "Expected opaque Multiply ExtGState");
     }
 }

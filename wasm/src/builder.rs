@@ -178,9 +178,11 @@ impl PdfBuilder {
         out.extend_from_slice(
             b"3 0 obj\n<< \
               /GSN << /Type /ExtGState /BM /Normal /ca 1 /CA 1 >> \
+              /GSH1 << /Type /ExtGState /BM /Multiply /ca 1 /CA 1 >> \
               /GSH << /Type /ExtGState /BM /Multiply /ca 0.85 /CA 0.85 >> \
               /GSM << /Type /ExtGState /BM /Multiply /ca 0.45 /CA 0.45 >> \
               /GSG << /Type /ExtGState /BM /Normal /ca 0.65 /CA 0.65 >> \
+              /GSF3 << /Type /ExtGState /BM /Normal /ca 0.35 /CA 0.35 >> \
               >>\nendobj\n",
         );
 
@@ -502,9 +504,11 @@ impl PdfBuilder {
 fn build_ext_gstate_dict() -> Dictionary {
     dictionary! {
         "GSN" => dictionary! { "Type" => "ExtGState", "BM" => "Normal", "ca" => 1, "CA" => 1 },
+        "GSH1" => dictionary! { "Type" => "ExtGState", "BM" => "Multiply", "ca" => 1, "CA" => 1 },
         "GSH" => dictionary! { "Type" => "ExtGState", "BM" => "Multiply", "ca" => 0.85f32, "CA" => 0.85f32 },
         "GSM" => dictionary! { "Type" => "ExtGState", "BM" => "Multiply", "ca" => 0.45f32, "CA" => 0.45f32 },
         "GSG" => dictionary! { "Type" => "ExtGState", "BM" => "Normal", "ca" => 0.65f32, "CA" => 0.65f32 },
+        "GSF3" => dictionary! { "Type" => "ExtGState", "BM" => "Normal", "ca" => 0.35f32, "CA" => 0.35f32 },
     }
 }
 

@@ -423,9 +423,19 @@ function extractPagesAndBlobsFromSqlite(db, onlyPageIndices = null) {
   }
 
   if (tables.has("ShapeEntity")) {
+    let hasLineStyle = false;
+    const infoStmt = db.prepare("PRAGMA table_info(ShapeEntity)");
+    while (infoStmt.step()) {
+      if (String(infoStmt.get()[1]).toLowerCase() === "line_style") {
+        hasLineStyle = true;
+      }
+    }
+    infoStmt.free();
+
     const shStmt = db.prepare(
-      "SELECT page_id, color, width, points, type, layer_id, style, opacity_of_fill_color " +
-        "FROM ShapeEntity ORDER BY creation_time ASC"
+      hasLineStyle
+        ? "SELECT page_id, color, width, points, type, layer_id, style, opacity_of_fill_color, line_style FROM ShapeEntity ORDER BY creation_time ASC"
+        : "SELECT page_id, color, width, points, type, layer_id, style, opacity_of_fill_color, 0 FROM ShapeEntity ORDER BY creation_time ASC"
     );
     while (shStmt.step()) {
       const r = shStmt.get();
@@ -455,13 +465,15 @@ function extractPagesAndBlobsFromSqlite(db, onlyPageIndices = null) {
       const width = Math.max(0.2, numOr(r[2], 2.0));
       const shapeType = typeof r[4] === "number" ? r[4] | 0 : 0;
       const style = typeof r[6] === "number" ? r[6] | 0 : 0;
-      const fillOp = Math.min(1.0, Math.max(0.0, numOr(r[7], 0.0) / 255.0));
+      const fillOp = Math.min(1.0, Math.max(0.0, numOr(r[7], 0.0) / 100.0));
+      const lineStyle = typeof r[8] === "number" ? r[8] | 0 : 0;
       orderedPages[pageIdx].shapes.push({
         shape_type: shapeType,
         rgba: argb32ToRgba(color),
         width,
         points: pts,
         style,
+        line_style: lineStyle,
         fill_opacity: fillOp,
       });
     }
