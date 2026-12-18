@@ -4,7 +4,14 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 
 use crate::geometry::{build_ribbon_polygon, split_active_segments};
+use crate::images::exif_placement_ctm;
 use crate::models::{NotePage, QuoteData, ShapeData, StrokeData, STANDARD_PX_TO_PT};
+
+#[derive(Debug, Default)]
+pub struct PageImageRefs {
+    pub bg_image: Option<(String, u16)>, // (xobject_name, exif_orientation)
+    pub overlays: Vec<(String, (f32, f32, f32, f32), f32, u16)>, // (name, bounds, rot_deg, exif_orient)
+}
 
 #[inline]
 fn push_f2(buf: &mut Vec<u8>, val: f32) {
@@ -135,9 +142,13 @@ pub fn render_compressed_page_stream(
     pdf_h: f32,
     is_pdf_backed: bool,
     render_background: bool,
+    image_refs: &PageImageRefs,
 ) -> Option<Vec<u8>> {
-    let need_bg = !is_pdf_backed && render_background;
+    let has_bg_img = image_refs.bg_image.is_some();
+    let has_overlay_imgs = !image_refs.overlays.is_empty();
+    let need_bg = !is_pdf_backed && (render_background || has_bg_img);
     if !need_bg
+        && !has_overlay_imgs
         && page.quotes.is_empty()
         && page.strokes.is_empty()
         && page.shapes.is_empty()
@@ -152,7 +163,21 @@ pub fn render_compressed_page_stream(
     buf.extend_from_slice(b"q\n1 J 1 j\n");
 
     if need_bg {
-        draw_paper_background(&mut buf, page, pdf_x0, pdf_y0, pdf_w, pdf_h, &mapper);
+        draw_paper_background(
+            &mut buf,
+            page,
+            pdf_x0,
+            pdf_y0,
+            pdf_w,
+            pdf_h,
+            &mapper,
+            render_background,
+            image_refs.bg_image.as_ref(),
+        );
+    }
+
+    if has_overlay_imgs {
+        draw_overlay_images(&mut buf, &image_refs.overlays, &mapper);
     }
 
     if !page.quotes.is_empty() {
@@ -162,9 +187,11 @@ pub fn render_compressed_page_stream(
     let mut active_gs: &[u8] = b"";
     for stroke in &page.strokes {
         if stroke.is_highlighter {
-            if active_gs != b"/GSM" {
-                buf.extend_from_slice(b"/GSM gs\n");
-                active_gs = b"/GSM";
+            let desired: &[u8] = if stroke.rgba.3 >= 0.85 { b"/GSH1" } else { b"/GSM" };
+            if active_gs != desired {
+                buf.extend_from_slice(desired);
+                buf.extend_from_slice(b" gs\n");
+                active_gs = desired;
             }
             draw_stroke(&mut buf, stroke, &mapper);
         }
@@ -197,6 +224,67 @@ pub fn render_compressed_page_stream(
     encoder.finish().ok()
 }
 
+fn push_cm_and_do(buf: &mut Vec<u8>, m: [f32; 6], name: &str) {
+    buf.extend_from_slice(b"q\n");
+    for (idx, val) in m.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b' ');
+        }
+        push_f2(buf, *val);
+    }
+    buf.extend_from_slice(b" cm\n/");
+    buf.extend_from_slice(name.as_bytes());
+    buf.extend_from_slice(b" Do\nQ\n");
+}
+
+fn draw_overlay_images(
+    buf: &mut Vec<u8>,
+    overlays: &[(String, (f32, f32, f32, f32), f32, u16)],
+    mapper: &CoordMapper,
+) {
+    buf.extend_from_slice(b"/GSN gs\n");
+    for (name, (l, t, r, b), rot_deg, exif_orient) in overlays {
+        let (x0, y_top) = mapper.map(*l, *t);
+        let (x1, y_bot) = mapper.map(*r, *b);
+        let rw = (x1 - x0).abs();
+        let rh = (y_top - y_bot).abs();
+        if rw < 0.5 || rh < 0.5 {
+            continue;
+        }
+        let bx = x0.min(x1);
+        let by = y_bot.min(y_top);
+
+        if rot_deg.abs() > 0.05 {
+            let cx = bx + rw * 0.5;
+            let cy = by + rh * 0.5;
+            let rad = -rot_deg.to_radians();
+            let c = rad.cos();
+            let s = rad.sin();
+            buf.extend_from_slice(b"q\n");
+            // Translate to center, rotate, translate back
+            push_f2(buf, c);
+            buf.push(b' ');
+            push_f2(buf, s);
+            buf.push(b' ');
+            push_f2(buf, -s);
+            buf.push(b' ');
+            push_f2(buf, c);
+            buf.push(b' ');
+            push_f2(buf, cx - c * cx + s * cy);
+            buf.push(b' ');
+            push_f2(buf, cy - s * cx - c * cy);
+            buf.extend_from_slice(b" cm\n");
+            let m = exif_placement_ctm(bx, by, rw, rh, *exif_orient);
+            push_cm_and_do(buf, m, name);
+            buf.extend_from_slice(b"Q\n");
+        } else {
+            let m = exif_placement_ctm(bx, by, rw, rh, *exif_orient);
+            push_cm_and_do(buf, m, name);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_paper_background(
     buf: &mut Vec<u8>,
     page: &NotePage,
@@ -205,10 +293,12 @@ fn draw_paper_background(
     pdf_w: f32,
     pdf_h: f32,
     mapper: &CoordMapper,
+    render_background: bool,
+    bg_image: Option<&(String, u16)>,
 ) {
     let (r, g, b, a) = page.bg_rgba;
     buf.extend_from_slice(b"/GSN gs\n");
-    if a > 0.01 && (r < 0.999 || g < 0.999 || b < 0.999) {
+    if render_background && a > 0.01 && (r < 0.999 || g < 0.999 || b < 0.999) {
         push_rgb_fill(buf, r, g, b);
         push_f2(buf, pdf_x0);
         buf.push(b' ');
@@ -218,6 +308,19 @@ fn draw_paper_background(
         buf.push(b' ');
         push_f2(buf, pdf_h);
         buf.extend_from_slice(b" re f\n");
+    }
+
+    if let Some((img_name, exif_orient)) = bg_image {
+        let (ix0, iy_top) = mapper.map(0.0, 0.0);
+        let (ix1, iy_bot) = mapper.map(page.width, page.height);
+        let iw = (ix1 - ix0).abs().max(1.0);
+        let ih = (iy_top - iy_bot).abs().max(1.0);
+        let m = exif_placement_ctm(ix0.min(ix1), iy_bot.min(iy_top), iw, ih, *exif_orient);
+        push_cm_and_do(buf, m, img_name);
+    }
+
+    if !render_background {
+        return;
     }
 
     let ps = &page.paper_style;
@@ -343,50 +446,734 @@ fn draw_quotes(buf: &mut Vec<u8>, quotes: &[QuoteData], mapper: &CoordMapper) {
     }
 }
 
+#[inline]
+fn push_move(buf: &mut Vec<u8>, mapper: &CoordMapper, nx: f32, ny: f32) {
+    let (px, py) = mapper.map(nx, ny);
+    push_f2(buf, px);
+    buf.push(b' ');
+    push_f2(buf, py);
+    buf.extend_from_slice(b" m\n");
+}
+
+#[inline]
+fn push_line(buf: &mut Vec<u8>, mapper: &CoordMapper, nx: f32, ny: f32) {
+    let (px, py) = mapper.map(nx, ny);
+    push_f2(buf, px);
+    buf.push(b' ');
+    push_f2(buf, py);
+    buf.extend_from_slice(b" l\n");
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_cubic(
+    buf: &mut Vec<u8>,
+    mapper: &CoordMapper,
+    c1x: f32,
+    c1y: f32,
+    c2x: f32,
+    c2y: f32,
+    ex: f32,
+    ey: f32,
+) {
+    let (p1x, p1y) = mapper.map(c1x, c1y);
+    let (p2x, p2y) = mapper.map(c2x, c2y);
+    let (pex, pey) = mapper.map(ex, ey);
+    push_f2(buf, p1x);
+    buf.push(b' ');
+    push_f2(buf, p1y);
+    buf.push(b' ');
+    push_f2(buf, p2x);
+    buf.push(b' ');
+    push_f2(buf, p2y);
+    buf.push(b' ');
+    push_f2(buf, pex);
+    buf.push(b' ');
+    push_f2(buf, pey);
+    buf.extend_from_slice(b" c\n");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EllipseArc {
+    Full,
+    UpperBack,
+    LowerFront,
+}
+
+fn push_ellipse_arc(
+    buf: &mut Vec<u8>,
+    mapper: &CoordMapper,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    arc: EllipseArc,
+    emit_move: bool,
+) {
+    const K: f32 = 0.552_284_8;
+    let kx = rx * K;
+    let ky = ry * K;
+    match arc {
+        EllipseArc::Full => {
+            if emit_move {
+                push_move(buf, mapper, cx + rx, cy);
+            }
+            push_cubic(buf, mapper, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+            push_cubic(buf, mapper, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+            push_cubic(buf, mapper, cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+            push_cubic(buf, mapper, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+        }
+        EllipseArc::UpperBack => {
+            if emit_move {
+                push_move(buf, mapper, cx - rx, cy);
+            }
+            push_cubic(buf, mapper, cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+            push_cubic(buf, mapper, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+        }
+        EllipseArc::LowerFront => {
+            if emit_move {
+                push_move(buf, mapper, cx + rx, cy);
+            }
+            push_cubic(buf, mapper, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+            push_cubic(buf, mapper, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+        }
+    }
+}
+
+fn push_dash_pattern(buf: &mut Vec<u8>, line_style: i32, width_pt: f32, active_dash: &mut i32) {
+    let target = match line_style {
+        1 | 2 | 19 => line_style,
+        _ => 0,
+    };
+    if *active_dash == target {
+        return;
+    }
+    *active_dash = target;
+    match target {
+        1 => {
+            buf.push(b'[');
+            push_f2(buf, 3.0 * width_pt);
+            buf.push(b' ');
+            push_f2(buf, 2.0 * width_pt);
+            buf.extend_from_slice(b"] 0 d\n");
+        }
+        2 => {
+            buf.extend_from_slice(b"[0.01 ");
+            push_f2(buf, 3.0 * width_pt);
+            buf.extend_from_slice(b"] 0 d\n");
+        }
+        19 => {
+            buf.push(b'[');
+            push_f2(buf, 5.0 * width_pt);
+            buf.push(b' ');
+            push_f2(buf, 5.0 * width_pt);
+            buf.extend_from_slice(b"] 0 d\n");
+        }
+        _ => buf.extend_from_slice(b"[] 0 d\n"),
+    }
+}
+
+fn points_bbox(pts: &[(f32, f32)]) -> (f32, f32, f32, f32, f32, f32) {
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    (x0, y0, x1, y1, (x1 - x0).max(0.5), (y1 - y0).max(0.5))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_filled_arrowhead(
+    buf: &mut Vec<u8>,
+    mapper: &CoordMapper,
+    from_x: f32,
+    from_y: f32,
+    tip_x: f32,
+    tip_y: f32,
+    ah_len: f32,
+    ah_hw: f32,
+) {
+    let dx = tip_x - from_x;
+    let dy = tip_y - from_y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-3 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let bx = tip_x - ah_len * ux;
+    let by = tip_y - ah_len * uy;
+    let nx = -uy * ah_hw;
+    let ny = ux * ah_hw;
+    push_move(buf, mapper, tip_x, tip_y);
+    push_line(buf, mapper, bx + nx, by + ny);
+    push_line(buf, mapper, bx - nx, by - ny);
+    buf.extend_from_slice(b"h f\n");
+}
+
 fn draw_shape(buf: &mut Vec<u8>, sh: &ShapeData, mapper: &CoordMapper) {
     if sh.points.len() < 2 || sh.rgba.3 <= 0.01 {
         return;
     }
     let (r, g, b, _) = sh.rgba;
     let width_pt = (sh.width * mapper.s_avg).max(0.3);
+    let (x0, y0, x1, y1, w, h) = points_bbox(&sh.points);
+    let should_fill = sh.style != 0 && sh.fill_opacity > 0.01;
+    let mut active_dash = 0i32;
+    let hidden_dash = if sh.line_style == 2 { 2 } else { 1 };
+
+    if should_fill
+        && !matches!(sh.shape_type, 0 | 7 | 19 | 20 | 21 | 22 | 23 | 24)
+    {
+        let fill_gs: Option<&[u8]> = if sh.fill_opacity >= 0.85 {
+            None
+        } else if sh.fill_opacity >= 0.50 {
+            Some(b"/GSG gs\n")
+        } else {
+            Some(b"/GSF3 gs\n")
+        };
+        if let Some(gs_cmd) = fill_gs {
+            buf.extend_from_slice(gs_cmd);
+        }
+        push_rgb_fill(buf, r, g, b);
+
+        match sh.shape_type {
+            6 | 8 | 16 => {
+                push_ellipse_arc(
+                    buf,
+                    mapper,
+                    x0 + w * 0.5,
+                    y0 + h * 0.5,
+                    w * 0.5,
+                    h * 0.5,
+                    EllipseArc::Full,
+                    true,
+                );
+                buf.extend_from_slice(b"h f\n");
+            }
+            10 => {
+                push_move(buf, mapper, x0 + 0.5 * w, y0 + 0.168 * h);
+                push_cubic(
+                    buf,
+                    mapper,
+                    x0 + 0.15 * w,
+                    y0 - 0.352 * h,
+                    x0 - 0.40 * w,
+                    y0 + 0.448 * h,
+                    x0 + 0.5 * w,
+                    y1,
+                );
+                push_cubic(
+                    buf,
+                    mapper,
+                    x0 + 1.40 * w,
+                    y0 + 0.448 * h,
+                    x0 + 0.85 * w,
+                    y0 - 0.352 * h,
+                    x0 + 0.5 * w,
+                    y0 + 0.168 * h,
+                );
+                buf.extend_from_slice(b"h f\n");
+            }
+            11 => {
+                let d = 0.261_203_88 * w.min(h);
+                push_move(buf, mapper, x0, y0 + d);
+                push_line(buf, mapper, x0 + d, y0);
+                push_line(buf, mapper, x1, y0);
+                push_line(buf, mapper, x1, y1 - d);
+                push_line(buf, mapper, x1 - d, y1);
+                push_line(buf, mapper, x0, y1);
+                buf.extend_from_slice(b"h f\n");
+            }
+            12 => {
+                push_move(buf, mapper, x0 + 0.5 * w, y0);
+                push_line(buf, mapper, x0, y0 + 0.895 * h);
+                push_line(buf, mapper, x0 + 0.5 * w, y1);
+                push_line(buf, mapper, x1, y0 + 0.895 * h);
+                buf.extend_from_slice(b"h f\n");
+            }
+            13 => {
+                let ym = y0 + 0.25 * h;
+                let xb = x0 + 0.75 * w;
+                push_move(buf, mapper, x0, ym);
+                push_line(buf, mapper, xb, y0);
+                push_line(buf, mapper, x1, ym);
+                push_line(buf, mapper, x1, y1);
+                push_line(buf, mapper, x0, y1);
+                buf.extend_from_slice(b"h f\n");
+            }
+            14 => {
+                let rx = w * 0.5;
+                let ry = (w / 6.0).min(h * 0.25);
+                let cx = x0 + rx;
+                let yt = y0 + ry;
+                let yb = y1 - ry;
+                push_ellipse_arc(buf, mapper, cx, yt, rx, ry, EllipseArc::UpperBack, true);
+                push_line(buf, mapper, x1, yb);
+                push_ellipse_arc(buf, mapper, cx, yb, rx, ry, EllipseArc::LowerFront, false);
+                push_line(buf, mapper, x0, yt);
+                buf.extend_from_slice(b"h f\n");
+            }
+            15 => {
+                let rx = w * 0.5;
+                let ry = (w / 6.0).min(h / 3.0);
+                let cx = x0 + rx;
+                let yb = y1 - ry;
+                push_move(buf, mapper, cx, y0);
+                push_line(buf, mapper, x1, yb);
+                push_ellipse_arc(buf, mapper, cx, yb, rx, ry, EllipseArc::LowerFront, false);
+                buf.extend_from_slice(b"h f\n");
+            }
+            17 => {
+                let cx = x0 + w * 0.5;
+                let rx = w * 0.5;
+                let yt = y0 + 0.375 * h;
+                let yb = y0 + 0.625 * h;
+                let dome_ry = 0.375 * h;
+                let eq_ry = h / 12.0;
+                push_ellipse_arc(buf, mapper, cx, yt, rx, dome_ry, EllipseArc::UpperBack, true);
+                push_ellipse_arc(buf, mapper, cx, yt, rx, eq_ry, EllipseArc::LowerFront, false);
+                buf.extend_from_slice(b"h f\n");
+                push_ellipse_arc(buf, mapper, cx, yb, rx, eq_ry, EllipseArc::UpperBack, true);
+                push_ellipse_arc(buf, mapper, cx, yb, rx, dome_ry, EllipseArc::LowerFront, false);
+                buf.extend_from_slice(b"h f\n");
+            }
+            _ => {
+                if sh.points.len() >= 3 {
+                    push_move(buf, mapper, sh.points[0].0, sh.points[0].1);
+                    for &(px, py) in &sh.points[1..] {
+                        push_line(buf, mapper, px, py);
+                    }
+                    buf.extend_from_slice(b"h f\n");
+                }
+            }
+        }
+
+        if fill_gs.is_some() {
+            buf.extend_from_slice(b"/GSN gs\n");
+        }
+    }
 
     push_rgb_stroke(buf, r, g, b);
     push_f2(buf, width_pt);
     buf.extend_from_slice(b" w\n");
 
-    match sh.style {
-        1 => buf.extend_from_slice(b"[4 3] 0 d\n"),
-        2 => buf.extend_from_slice(b"[1.5 2.5] 0 d\n"),
-        _ => buf.extend_from_slice(b"[] 0 d\n"),
+    match sh.shape_type {
+        0 => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            let p0 = sh.points[0];
+            if sh.points.len() >= 3 {
+                let p1 = sh.points[1];
+                let p2 = sh.points[sh.points.len() - 1];
+                let qx = 2.0 * p1.0 - 0.5 * (p0.0 + p2.0);
+                let qy = 2.0 * p1.1 - 0.5 * (p0.1 + p2.1);
+                let c1x = p0.0 + (2.0 / 3.0) * (qx - p0.0);
+                let c1y = p0.1 + (2.0 / 3.0) * (qy - p0.1);
+                let c2x = p2.0 + (2.0 / 3.0) * (qx - p2.0);
+                let c2y = p2.1 + (2.0 / 3.0) * (qy - p2.1);
+                push_move(buf, mapper, p0.0, p0.1);
+                push_cubic(buf, mapper, c1x, c1y, c2x, c2y, p2.0, p2.1);
+            } else {
+                let p1 = sh.points[1];
+                push_move(buf, mapper, p0.0, p0.1);
+                push_line(buf, mapper, p1.0, p1.1);
+            }
+            buf.extend_from_slice(b"S\n");
+        }
+        6 | 8 => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_ellipse_arc(
+                buf,
+                mapper,
+                x0 + w * 0.5,
+                y0 + h * 0.5,
+                w * 0.5,
+                h * 0.5,
+                EllipseArc::Full,
+                true,
+            );
+            buf.extend_from_slice(b"s\n");
+        }
+        7 => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            let p0 = sh.points[0];
+            let p1 = sh.points[sh.points.len() - 1];
+            push_move(buf, mapper, p0.0, p0.1);
+            push_line(buf, mapper, p1.0, p1.1);
+            buf.extend_from_slice(b"S\n");
+        }
+        10 => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_move(buf, mapper, x0 + 0.5 * w, y0 + 0.168 * h);
+            push_cubic(
+                buf,
+                mapper,
+                x0 + 0.15 * w,
+                y0 - 0.352 * h,
+                x0 - 0.40 * w,
+                y0 + 0.448 * h,
+                x0 + 0.5 * w,
+                y1,
+            );
+            push_cubic(
+                buf,
+                mapper,
+                x0 + 1.40 * w,
+                y0 + 0.448 * h,
+                x0 + 0.85 * w,
+                y0 - 0.352 * h,
+                x0 + 0.5 * w,
+                y0 + 0.168 * h,
+            );
+            buf.extend_from_slice(b"s\n");
+        }
+        11 => {
+            let d = 0.261_203_88 * w.min(h);
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_move(buf, mapper, x0, y0 + d);
+            push_line(buf, mapper, x1 - d, y0 + d);
+            push_line(buf, mapper, x1 - d, y1);
+            push_line(buf, mapper, x0, y1);
+            buf.extend_from_slice(b"h ");
+            push_move(buf, mapper, x0, y0 + d);
+            push_line(buf, mapper, x0 + d, y0);
+            push_line(buf, mapper, x1, y0);
+            push_line(buf, mapper, x1 - d, y0 + d);
+            push_move(buf, mapper, x1, y0);
+            push_line(buf, mapper, x1, y1 - d);
+            push_line(buf, mapper, x1 - d, y1);
+            buf.extend_from_slice(b"S\n");
+            push_dash_pattern(buf, hidden_dash, width_pt, &mut active_dash);
+            push_move(buf, mapper, x0 + d, y0);
+            push_line(buf, mapper, x0 + d, y1 - d);
+            push_line(buf, mapper, x1, y1 - d);
+            push_move(buf, mapper, x0 + d, y1 - d);
+            push_line(buf, mapper, x0, y1);
+            buf.extend_from_slice(b"S\n");
+        }
+        12 => {
+            let ax = x0 + 0.5 * w;
+            let ly = y0 + 0.895 * h;
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_move(buf, mapper, ax, y0);
+            push_line(buf, mapper, x0, ly);
+            push_line(buf, mapper, ax, y1);
+            push_line(buf, mapper, x1, ly);
+            buf.extend_from_slice(b"h ");
+            push_move(buf, mapper, ax, y0);
+            push_line(buf, mapper, ax, y1);
+            buf.extend_from_slice(b"S\n");
+            push_dash_pattern(buf, hidden_dash, width_pt, &mut active_dash);
+            push_move(buf, mapper, x0, ly);
+            push_line(buf, mapper, x1, ly);
+            buf.extend_from_slice(b"S\n");
+        }
+        13 => {
+            let ym = y0 + 0.25 * h;
+            let xb = x0 + 0.75 * w;
+            let yb = y0 + 0.75 * h;
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_move(buf, mapper, x0, ym);
+            push_line(buf, mapper, x1, ym);
+            push_line(buf, mapper, xb, y0);
+            buf.extend_from_slice(b"h ");
+            push_move(buf, mapper, x0, ym);
+            push_line(buf, mapper, x0, y1);
+            push_line(buf, mapper, x1, y1);
+            push_line(buf, mapper, x1, ym);
+            buf.extend_from_slice(b"S\n");
+            push_dash_pattern(buf, hidden_dash, width_pt, &mut active_dash);
+            push_move(buf, mapper, xb, y0);
+            push_line(buf, mapper, xb, yb);
+            push_line(buf, mapper, x0, y1);
+            push_move(buf, mapper, xb, yb);
+            push_line(buf, mapper, x1, y1);
+            buf.extend_from_slice(b"S\n");
+        }
+        14 => {
+            let rx = w * 0.5;
+            let ry = (w / 6.0).min(h * 0.25);
+            let cx = x0 + rx;
+            let yt = y0 + ry;
+            let yb = y1 - ry;
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_ellipse_arc(buf, mapper, cx, yt, rx, ry, EllipseArc::Full, true);
+            buf.extend_from_slice(b"h ");
+            push_move(buf, mapper, x0, yt);
+            push_line(buf, mapper, x0, yb);
+            push_move(buf, mapper, x1, yt);
+            push_line(buf, mapper, x1, yb);
+            push_ellipse_arc(buf, mapper, cx, yb, rx, ry, EllipseArc::LowerFront, true);
+            buf.extend_from_slice(b"S\n");
+            push_dash_pattern(buf, hidden_dash, width_pt, &mut active_dash);
+            push_ellipse_arc(buf, mapper, cx, yb, rx, ry, EllipseArc::UpperBack, true);
+            buf.extend_from_slice(b"S\n");
+        }
+        15 => {
+            let rx = w * 0.5;
+            let ry = (w / 6.0).min(h / 3.0);
+            let cx = x0 + rx;
+            let yb = y1 - ry;
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_move(buf, mapper, x0, yb);
+            push_line(buf, mapper, cx, y0);
+            push_line(buf, mapper, x1, yb);
+            push_ellipse_arc(buf, mapper, cx, yb, rx, ry, EllipseArc::LowerFront, true);
+            buf.extend_from_slice(b"S\n");
+            push_dash_pattern(buf, hidden_dash, width_pt, &mut active_dash);
+            push_ellipse_arc(buf, mapper, cx, yb, rx, ry, EllipseArc::UpperBack, true);
+            buf.extend_from_slice(b"S\n");
+        }
+        16 => {
+            let cx = x0 + w * 0.5;
+            let cy = y0 + h * 0.5;
+            let rx = w * 0.5;
+            let ry = h * 0.5;
+            let eq_ry = h * 0.125;
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_ellipse_arc(buf, mapper, cx, cy, rx, ry, EllipseArc::Full, true);
+            buf.extend_from_slice(b"h ");
+            push_ellipse_arc(buf, mapper, cx, cy, rx, eq_ry, EllipseArc::LowerFront, true);
+            buf.extend_from_slice(b"S\n");
+            push_dash_pattern(buf, hidden_dash, width_pt, &mut active_dash);
+            push_ellipse_arc(buf, mapper, cx, cy, rx, eq_ry, EllipseArc::UpperBack, true);
+            buf.extend_from_slice(b"S\n");
+        }
+        17 => {
+            let cx = x0 + w * 0.5;
+            let rx = w * 0.5;
+            let yt = y0 + 0.375 * h;
+            let yb = y0 + 0.625 * h;
+            let dome_ry = 0.375 * h;
+            let eq_ry = h / 12.0;
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_ellipse_arc(buf, mapper, cx, yt, rx, dome_ry, EllipseArc::UpperBack, true);
+            push_ellipse_arc(buf, mapper, cx, yt, rx, eq_ry, EllipseArc::LowerFront, true);
+            push_ellipse_arc(buf, mapper, cx, yb, rx, eq_ry, EllipseArc::Full, true);
+            buf.extend_from_slice(b"h ");
+            push_ellipse_arc(buf, mapper, cx, yb, rx, dome_ry, EllipseArc::LowerFront, true);
+            buf.extend_from_slice(b"S\n");
+            push_dash_pattern(buf, hidden_dash, width_pt, &mut active_dash);
+            push_ellipse_arc(buf, mapper, cx, yt, rx, eq_ry, EllipseArc::UpperBack, true);
+            buf.extend_from_slice(b"S\n");
+        }
+        19 => {
+            let dash_code = if sh.line_style == 2 { 2 } else { 19 };
+            push_dash_pattern(buf, dash_code, width_pt, &mut active_dash);
+            let p0 = sh.points[0];
+            let p1 = sh.points[sh.points.len() - 1];
+            push_move(buf, mapper, p0.0, p0.1);
+            push_line(buf, mapper, p1.0, p1.1);
+            buf.extend_from_slice(b"S\n");
+        }
+        20 => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            let p0 = sh.points[0];
+            let p1 = sh.points[sh.points.len() - 1];
+            let dx = p1.0 - p0.0;
+            let dy = p1.1 - p0.1;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1e-3 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let nx = uy;
+                let ny = -ux;
+                let step = (5.0 * sh.width).max(6.0);
+                let count = ((len / step).floor() as usize).max(1);
+                push_move(buf, mapper, p0.0, p0.1);
+                for k in 0..count {
+                    let s = if k % 2 == 0 { 1.0 } else { -1.0 };
+                    let a_d = (k as f32) * step;
+                    let b_d = if k + 1 == count { len } else { ((k + 1) as f32) * step };
+                    let seg_len = b_d - a_d;
+                    let ax = p0.0 + a_d * ux;
+                    let ay = p0.1 + a_d * uy;
+                    let bx = p0.0 + b_d * ux;
+                    let by = p0.1 + b_d * uy;
+                    let amp = (seg_len / 3.0) * s;
+                    push_cubic(
+                        buf,
+                        mapper,
+                        ax + (seg_len / 3.0) * ux + amp * nx,
+                        ay + (seg_len / 3.0) * uy + amp * ny,
+                        ax + (2.0 * seg_len / 3.0) * ux + amp * nx,
+                        ay + (2.0 * seg_len / 3.0) * uy + amp * ny,
+                        bx,
+                        by,
+                    );
+                }
+                buf.extend_from_slice(b"S\n");
+            }
+        }
+        21 | 22 => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            let p0 = sh.points[0];
+            let p1 = sh.points[sh.points.len() - 1];
+            let dx = p1.0 - p0.0;
+            let dy = p1.1 - p0.1;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1e-3 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let ah_len = (9.29 * sh.width).clamp(12.0, 0.35 * len);
+                let ah_hw = ah_len * 0.364;
+                let start_trim = if sh.shape_type == 22 { 0.90 * ah_len } else { 0.0 };
+                let end_trim = 0.90 * ah_len;
+                if len > start_trim + end_trim {
+                    push_move(buf, mapper, p0.0 + start_trim * ux, p0.1 + start_trim * uy);
+                    push_line(buf, mapper, p1.0 - end_trim * ux, p1.1 - end_trim * uy);
+                    buf.extend_from_slice(b"S\n");
+                }
+                push_rgb_fill(buf, r, g, b);
+                draw_filled_arrowhead(buf, mapper, p0.0, p0.1, p1.0, p1.1, ah_len, ah_hw);
+                if sh.shape_type == 22 {
+                    draw_filled_arrowhead(buf, mapper, p1.0, p1.1, p0.0, p0.1, ah_len, ah_hw);
+                }
+            }
+        }
+        23 => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            let cx = x0 + 0.5 * w;
+            let cy = y0 + 0.5 * h;
+            let ah_len = (8.13 * sh.width).clamp(10.0, 0.25 * w.min(h));
+            let ah_hw = ah_len * 0.364;
+            let trim = 0.90 * ah_len;
+            push_move(buf, mapper, x0, cy);
+            push_line(buf, mapper, (x1 - trim).max(x0), cy);
+            push_move(buf, mapper, cx, y1);
+            push_line(buf, mapper, cx, (y0 + trim).min(y1));
+            buf.extend_from_slice(b"S\n");
+            push_rgb_fill(buf, r, g, b);
+            draw_filled_arrowhead(buf, mapper, x0, cy, x1, cy, ah_len, ah_hw);
+            draw_filled_arrowhead(buf, mapper, cx, y1, cx, y0, ah_len, ah_hw);
+        }
+        24 => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            let p0 = sh.points[0];
+            let p1 = sh.points[sh.points.len() - 1];
+            let dx = p1.0 - p0.0;
+            let dy = p1.1 - p0.1;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1e-3 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let nx = -uy;
+                let ny = ux;
+                let r_brace = 15.0_f32.min(len * 0.25);
+                let mx = 0.5 * (p0.0 + p1.0);
+                let my = 0.5 * (p0.1 + p1.1);
+                let third = r_brace / 3.0;
+                push_move(buf, mapper, p0.0 - r_brace * nx, p0.1 - r_brace * ny);
+                push_cubic(
+                    buf,
+                    mapper,
+                    p0.0 - third * nx,
+                    p0.1 - third * ny,
+                    p0.0 + third * ux,
+                    p0.1 + third * uy,
+                    p0.0 + r_brace * ux,
+                    p0.1 + r_brace * uy,
+                );
+                push_line(buf, mapper, mx - r_brace * ux, my - r_brace * uy);
+                push_cubic(
+                    buf,
+                    mapper,
+                    mx - third * ux,
+                    my - third * uy,
+                    mx + third * nx,
+                    my + third * ny,
+                    mx + r_brace * nx,
+                    my + r_brace * ny,
+                );
+                push_cubic(
+                    buf,
+                    mapper,
+                    mx + third * nx,
+                    my + third * ny,
+                    mx + third * ux,
+                    my + third * uy,
+                    mx + r_brace * ux,
+                    my + r_brace * uy,
+                );
+                push_line(buf, mapper, p1.0 - r_brace * ux, p1.1 - r_brace * uy);
+                push_cubic(
+                    buf,
+                    mapper,
+                    p1.0 - third * ux,
+                    p1.1 - third * uy,
+                    p1.0 - third * nx,
+                    p1.1 - third * ny,
+                    p1.0 - r_brace * nx,
+                    p1.1 - r_brace * ny,
+                );
+                buf.extend_from_slice(b"S\n");
+            }
+        }
+        _ => {
+            push_dash_pattern(buf, sh.line_style, width_pt, &mut active_dash);
+            push_move(buf, mapper, sh.points[0].0, sh.points[0].1);
+            for &(px, py) in &sh.points[1..] {
+                push_line(buf, mapper, px, py);
+            }
+            if sh.points.len() >= 3 {
+                buf.extend_from_slice(b"s\n");
+            } else {
+                buf.extend_from_slice(b"S\n");
+            }
+        }
     }
 
-    let (p0x, p0y) = mapper.map(sh.points[0].0, sh.points[0].1);
-    push_f2(buf, p0x);
-    buf.push(b' ');
-    push_f2(buf, p0y);
-    buf.extend_from_slice(b" m\n");
+    push_dash_pattern(buf, 0, width_pt, &mut active_dash);
+}
 
-    for &(x, y) in &sh.points[1..] {
-        let (px, py) = mapper.map(x, y);
-        push_f2(buf, px);
-        buf.push(b' ');
-        push_f2(buf, py);
-        buf.extend_from_slice(b" l\n");
-    }
-
-    let is_closed = sh.points.len() >= 3 && !matches!(sh.shape_type, 7 | 8);
-    if is_closed && sh.fill_opacity > 0.01 {
-        push_rgb_fill(buf, r, g, b);
-        buf.extend_from_slice(b"b\n");
-    } else if is_closed {
-        buf.extend_from_slice(b"s\n");
+fn push_chisel_segment(
+    buf: &mut Vec<u8>,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    rx: f32,
+    ry: f32,
+) {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let sx = if dx >= 0.0 { rx } else { -rx };
+    let sy = if dy >= 0.0 { ry } else { -ry };
+    let verts = if (dx >= 0.0) == (dy >= 0.0) {
+        [
+            (ax - sx, ay - sy),
+            (ax + sx, ay - sy),
+            (bx + sx, by - sy),
+            (bx + sx, by + sy),
+            (bx - sx, by + sy),
+            (ax - sx, ay + sy),
+        ]
     } else {
-        buf.extend_from_slice(b"S\n");
+        [
+            (ax - sx, ay - sy),
+            (ax - sx, ay + sy),
+            (bx - sx, by + sy),
+            (bx + sx, by + sy),
+            (bx + sx, by - sy),
+            (ax + sx, ay - sy),
+        ]
+    };
+    push_f2(buf, verts[0].0);
+    buf.push(b' ');
+    push_f2(buf, verts[0].1);
+    buf.extend_from_slice(b" m ");
+    for &(vx, vy) in &verts[1..] {
+        push_f2(buf, vx);
+        buf.push(b' ');
+        push_f2(buf, vy);
+        buf.extend_from_slice(b" l ");
     }
-
-    if sh.style != 0 {
-        buf.extend_from_slice(b"[] 0 d\n");
-    }
+    buf.extend_from_slice(b"h\n");
 }
 
 fn draw_stroke(buf: &mut Vec<u8>, stroke: &StrokeData, mapper: &CoordMapper) {
@@ -399,11 +1186,46 @@ fn draw_stroke(buf: &mut Vec<u8>, stroke: &StrokeData, mapper: &CoordMapper) {
         return;
     }
 
-    if stroke.is_highlighter || !stroke.is_pressure_sensitive {
+    if stroke.is_chisel_highlighter {
+        let w_pt = (stroke.base_width * mapper.s_avg).max(0.35);
+        let rx = w_pt / 6.0;
+        let ry = w_pt * 0.5;
+        push_rgb_fill(buf, r, g, b);
+        for seg in segments {
+            if seg.len() == 1 {
+                let (px, py) = mapper.map(seg[0].0, seg[0].1);
+                push_f2(buf, px - rx);
+                buf.push(b' ');
+                push_f2(buf, py - ry);
+                buf.push(b' ');
+                push_f2(buf, 2.0 * rx);
+                buf.push(b' ');
+                push_f2(buf, 2.0 * ry);
+                buf.extend_from_slice(b" re\n");
+            } else {
+                let (mut px0, mut py0) = mapper.map(seg[0].0, seg[0].1);
+                for &(x, y, _) in &seg[1..] {
+                    let (px1, py1) = mapper.map(x, y);
+                    push_chisel_segment(buf, px0, py0, px1, py1, rx, ry);
+                    px0 = px1;
+                    py0 = py1;
+                }
+            }
+        }
+        buf.extend_from_slice(b"f\n");
+        return;
+    }
+
+    if stroke.is_highlighter || !stroke.is_pressure_sensitive || stroke.line_style != 0 {
         let width_pt = (stroke.base_width * mapper.s_avg).max(0.35);
         push_rgb_stroke(buf, r, g, b);
         push_f2(buf, width_pt);
         buf.extend_from_slice(b" w\n");
+
+        let mut active_dash = 0i32;
+        if stroke.line_style != 0 {
+            push_dash_pattern(buf, stroke.line_style, width_pt, &mut active_dash);
+        }
 
         for seg in segments {
             if seg.len() == 1 {
@@ -434,6 +1256,8 @@ fn draw_stroke(buf: &mut Vec<u8>, stroke: &StrokeData, mapper: &CoordMapper) {
                 buf.extend_from_slice(b"S\n");
             }
         }
+
+        push_dash_pattern(buf, 0, width_pt, &mut active_dash);
         return;
     }
 

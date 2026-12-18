@@ -19,6 +19,7 @@ if (-not ($targets -contains "wasm32-unknown-unknown")) {
 }
 
 Write-Host "[2/3] Compilation Rust -> WebAssembly (release)..." -ForegroundColor Cyan
+$env:RUSTFLAGS = "--cfg getrandom_backend=`"wasm_js`" --remap-path-prefix=$env:USERPROFILE=/home --remap-path-prefix=$ScriptDir=/src"
 cargo build --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --release
 if ($LASTEXITCODE -ne 0) {
     throw "Echec de cargo build wasm32-unknown-unknown"

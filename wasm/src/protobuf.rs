@@ -41,6 +41,50 @@ fn read_mat3_le(slice: &[u8]) -> Mat3 {
     m
 }
 
+fn parse_brush_prop_entry(slice: &[u8]) -> Option<(&str, f32)> {
+    let mut pos = 0usize;
+    let end = slice.len();
+    let mut key: Option<&str> = None;
+    let mut val: Option<f32> = None;
+    while pos < end {
+        let tag = decode_varint(slice, &mut pos).ok()?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        match wire_type {
+            0 => {
+                let _ = decode_varint(slice, &mut pos).ok()?;
+            }
+            1 => {
+                if pos + 8 > end {
+                    return None;
+                }
+                pos += 8;
+            }
+            2 => {
+                let sz = decode_varint(slice, &mut pos).ok()? as usize;
+                if pos + sz > end {
+                    return None;
+                }
+                if field_num == 1 {
+                    key = std::str::from_utf8(&slice[pos..pos + sz]).ok();
+                }
+                pos += sz;
+            }
+            5 => {
+                if pos + 4 > end {
+                    return None;
+                }
+                if field_num == 2 {
+                    val = Some(read_f32_le(&slice[pos..pos + 4]));
+                }
+                pos += 4;
+            }
+            _ => return None,
+        }
+    }
+    Some((key?, val?))
+}
+
 /// Zero-copy Protobuf wire-format decoder for `StrokeEntity.ink_stroke_blob`.
 pub fn decode_ink_stroke_blob(blob: &[u8], has_sql_bbox: bool) -> Option<StrokeData> {
     let mut pos = 0usize;
@@ -49,6 +93,7 @@ pub fn decode_ink_stroke_blob(blob: &[u8], has_sql_bbox: bool) -> Option<StrokeD
     let mut brush_size: f32 = 4.0;
     let mut rgba = (0.0f32, 0.0f32, 0.0f32, 1.0f32);
     let mut brush_type: &str = "notein-fountain-v2";
+    let mut line_style: i32 = 0;
     let mut xy_slice: &[u8] = &[];
     let mut attr_slice: &[u8] = &[];
     let mut m12: Mat3 = IDENTITY_MAT3;
@@ -91,6 +136,11 @@ pub fn decode_ink_stroke_blob(blob: &[u8], has_sql_bbox: bool) -> Option<StrokeD
                     11 => attr_slice = slice,
                     12 if size == 36 => m12 = read_mat3_le(slice),
                     13 if size == 36 => m13 = read_mat3_le(slice),
+                    14 => {
+                        if let Some(("line_style", v)) = parse_brush_prop_entry(slice) {
+                            line_style = v.round() as i32;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -154,8 +204,10 @@ pub fn decode_ink_stroke_blob(blob: &[u8], has_sql_bbox: bool) -> Option<StrokeD
         base_width: (brush_size * scale).max(0.1),
         points,
         is_highlighter,
+        is_chisel_highlighter: false,
         is_pressure_sensitive,
         has_sql_bbox,
+        line_style,
     })
 }
 
@@ -169,13 +221,10 @@ pub fn decode_record_json_stroke(json_str: &str, has_sql_bbox: bool) -> Option<S
 
     let stroke_type = v.get("type").and_then(Value::as_i64).unwrap_or(0);
     let color_int = v.get("color").and_then(Value::as_i64).unwrap_or(-16_777_216);
-    let mut rgba = argb32_to_rgba(color_int);
+    let rgba = argb32_to_rgba(color_int);
     let width = v.get("width").and_then(Value::as_f64).unwrap_or(4.0) as f32;
 
     let is_highlighter = matches!(stroke_type, 2 | 3 | 9) || rgba.3 < 0.85;
-    if is_highlighter && rgba.3 > 0.75 {
-        rgba.3 = 0.42;
-    }
 
     let mut points = Vec::with_capacity(raw_pts.len());
     for pt in raw_pts {
@@ -200,7 +249,9 @@ pub fn decode_record_json_stroke(json_str: &str, has_sql_bbox: bool) -> Option<S
         base_width: width.max(0.1),
         points,
         is_highlighter,
+        is_chisel_highlighter: stroke_type == 9,
         is_pressure_sensitive: !is_highlighter,
         has_sql_bbox,
+        line_style: 0,
     })
 }

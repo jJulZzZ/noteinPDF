@@ -200,9 +200,10 @@ function isLikeNone(x) {
  * @param {string} title
  * @param {boolean} raw_only
  * @param {boolean} render_background
+ * @param {Uint8Array | null} [image_assets]
  * @returns {Uint8Array}
  */
-export function build_pdf_from_sql_data(pages_json, packed_blobs, embedded_pdf, title, raw_only, render_background) {
+export function build_pdf_from_sql_data(pages_json, packed_blobs, embedded_pdf, title, raw_only, render_background, image_assets) {
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
         const ptr0 = passStringToWasm0(pages_json, wasm.__wbindgen_export_1, wasm.__wbindgen_export_2);
@@ -213,7 +214,9 @@ export function build_pdf_from_sql_data(pages_json, packed_blobs, embedded_pdf, 
         var len2 = WASM_VECTOR_LEN;
         const ptr3 = passStringToWasm0(title, wasm.__wbindgen_export_1, wasm.__wbindgen_export_2);
         const len3 = WASM_VECTOR_LEN;
-        wasm.build_pdf_from_sql_data(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, raw_only, render_background);
+        var ptr4 = isLikeNone(image_assets) ? 0 : passArray8ToWasm0(image_assets, wasm.__wbindgen_export_1);
+        var len4 = WASM_VECTOR_LEN;
+        wasm.build_pdf_from_sql_data(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, raw_only, render_background, ptr4, len4);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
         var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
@@ -221,9 +224,65 @@ export function build_pdf_from_sql_data(pages_json, packed_blobs, embedded_pdf, 
         if (r3) {
             throw takeObject(r2);
         }
-        var v5 = getArrayU8FromWasm0(r0, r1).slice();
+        var v6 = getArrayU8FromWasm0(r0, r1).slice();
         wasm.__wbindgen_export_3(r0, r1 * 1, 1);
-        return v5;
+        return v6;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+let cachedUint32ArrayMemory0 = null;
+
+function getUint32ArrayMemory0() {
+    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
+        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
+    }
+    return cachedUint32ArrayMemory0;
+}
+
+function passArray32ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 4, 4) >>> 0;
+    getUint32ArrayMemory0().set(arg, ptr / 4);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+/**
+ * @param {string} pages_json
+ * @param {Uint8Array} packed_blobs
+ * @param {Uint8Array | null | undefined} embedded_pdf
+ * @param {string} title
+ * @param {Uint32Array} page_indices
+ * @param {boolean} render_background
+ * @param {Uint8Array | null} [image_assets]
+ * @returns {Uint8Array}
+ */
+export function build_pdf_page_subset_from_sql_data(pages_json, packed_blobs, embedded_pdf, title, page_indices, render_background, image_assets) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(pages_json, wasm.__wbindgen_export_1, wasm.__wbindgen_export_2);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(packed_blobs, wasm.__wbindgen_export_1);
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = isLikeNone(embedded_pdf) ? 0 : passArray8ToWasm0(embedded_pdf, wasm.__wbindgen_export_1);
+        var len2 = WASM_VECTOR_LEN;
+        const ptr3 = passStringToWasm0(title, wasm.__wbindgen_export_1, wasm.__wbindgen_export_2);
+        const len3 = WASM_VECTOR_LEN;
+        const ptr4 = passArray32ToWasm0(page_indices, wasm.__wbindgen_export_1);
+        const len4 = WASM_VECTOR_LEN;
+        var ptr5 = isLikeNone(image_assets) ? 0 : passArray8ToWasm0(image_assets, wasm.__wbindgen_export_1);
+        var len5 = WASM_VECTOR_LEN;
+        wasm.build_pdf_page_subset_from_sql_data(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, render_background, ptr5, len5);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        if (r3) {
+            throw takeObject(r2);
+        }
+        var v7 = getArrayU8FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export_3(r0, r1 * 1, 1);
+        return v7;
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
     }
@@ -253,6 +312,13 @@ export class UnpackedDbfile {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_unpackeddbfile_free(ptr, 0);
+    }
+    /**
+     * @returns {boolean}
+     */
+    get has_images() {
+        const ret = wasm.unpackeddbfile_has_images(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * @returns {boolean}
@@ -313,6 +379,25 @@ export class UnpackedDbfile {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
             wasm.unpackeddbfile_take_embedded_pdf_bytes(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            let v1;
+            if (r0 !== 0) {
+                v1 = getArrayU8FromWasm0(r0, r1).slice();
+                wasm.__wbindgen_export_3(r0, r1 * 1, 1);
+            }
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * @returns {Uint8Array | undefined}
+     */
+    take_image_assets_bytes() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.unpackeddbfile_take_image_assets_bytes(retptr, this.__wbg_ptr);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             let v1;
@@ -424,6 +509,7 @@ function __wbg_finalize_init(instance, module) {
     wasm = instance.exports;
     __wbg_init.__wbindgen_wasm_module = module;
     cachedDataViewMemory0 = null;
+    cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
 
 
